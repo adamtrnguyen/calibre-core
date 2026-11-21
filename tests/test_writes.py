@@ -139,6 +139,18 @@ def test_isbn_matching_ignores_punctuation(library):
     assert r["verdict"] == "block"
 
 
+@pytest.mark.parametrize(
+    ("on_record", "incoming"),
+    [("0471830062", "9780471830061"), ("9780471830061", "0471830062")],
+)
+def test_isbn10_and_its_isbn13_block_in_either_direction(library, on_record, incoming):
+    """An ISBN-10 and its ISBN-13 name the same edition, whichever side holds which."""
+    library.add(5, "Some Book", authors="A Writer", isbn=on_record)
+    r = check_duplicate(title="Some Other Title", authors="X", isbn=incoming)
+    assert r["verdict"] == "block"
+    assert [s["book_id"] for s in r["signals"] if s["signal"] == "isbn"] == [5]
+
+
 def test_same_title_and_author_only_warns(library):
     """A title+author match needs a human: it could be two editions."""
     library.add(1, "Systems Thinking, Systems Practice", authors="Peter Checkland")

@@ -12,7 +12,7 @@ import re
 import sqlite3
 
 from calibre_core.domain.duplicates import dupok_pairs, excused_within, sha256
-from calibre_core.domain.isbn import clean_isbn
+from calibre_core.domain.isbn import to_isbn13
 from calibre_core.domain.normalize import author_surname, dedup_key
 from calibre_core.domain.write_rules import WriteBlocked, reject_html_entities
 from calibre_core.infrastructure.calibredb import (
@@ -29,12 +29,13 @@ from calibre_core.infrastructure.sqlite import connect, library_path
 
 
 def _isbn_signals(con: sqlite3.Connection, isbn: str | None) -> list[dict]:
-    if not isbn or not (want := clean_isbn(isbn)):
+    # Both sides in ISBN-13 form, so an ISBN-10 and its ISBN-13 match each other.
+    if not isbn or not (want := to_isbn13(isbn)):
         return []
     return [
         {"signal": "isbn", "book_id": bid, "detail": f"ISBN {val}"}
         for bid, val in con.execute("SELECT book, val FROM identifiers WHERE type='isbn'")
-        if clean_isbn(val) == want
+        if to_isbn13(val) == want
     ]
 
 

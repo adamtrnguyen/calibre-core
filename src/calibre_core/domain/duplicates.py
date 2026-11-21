@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from calibre_core.domain.book import Book
-from calibre_core.domain.isbn import clean_isbn
+from calibre_core.domain.isbn import to_isbn13
 from calibre_core.domain.normalize import author_surname, dedup_key
 from calibre_core.infrastructure.records import load_books
 from calibre_core.infrastructure.sqlite import connect, custom_column_id
@@ -179,11 +179,14 @@ def size_groups(
 
 
 def isbn_groups(books: list[Book] | None = None, db: Path | None = None) -> list[list[Book]]:
-    """Group by identical cleaned ISBN — same edition, per the publisher."""
+    """Group by identical ISBN in its ISBN-13 form — same edition, per the publisher.
+
+    The ISBN-13 form is the key so that an ISBN-10 and its ISBN-13 group together.
+    """
     books = books if books is not None else load_books(db)
     buckets: dict[str, list[Book]] = defaultdict(list)
     for b in books:
-        c = clean_isbn(b.isbn)
+        c = to_isbn13(b.isbn)
         if c:
             buckets[c].append(b)
     return sorted(

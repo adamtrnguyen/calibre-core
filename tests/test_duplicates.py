@@ -347,6 +347,13 @@ def test_isbn_punctuation_does_not_prevent_a_match(library):
     assert [[b.id for b in g] for g in isbn_groups()] == [[1, 2]]
 
 
+def test_isbn10_and_its_isbn13_group(library):
+    """One record holds the ISBN-10, one the ISBN-13: the same edition."""
+    library.add(1, "A Book", isbn="0471830062")
+    library.add(2, "A Book Reprint", isbn="9780471830061")
+    assert [[b.id for b in g] for g in isbn_groups()] == [[1, 2]]
+
+
 def test_books_without_isbns_are_not_grouped_with_each_other(library):
     """761 records in the real library have no ISBN. Treating absence as a shared
     value would put all of them in one group."""
