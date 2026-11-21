@@ -151,9 +151,45 @@ def inject_outline(
     # The backup is taken only now, once the replacement is known good: copying
     # first would leave a backup behind for every file whose save fails
     # verification.
-    backup_dir = Path(backup_dir)
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup = backup_dir / path.name
-    shutil.copy2(path, backup)
+    try:
+        backup = _write_backup(path, Path(backup_dir))
+    except OSError as exc:
+        # No backup means no way back, so the original stays where it is.
+        tmp.unlink(missing_ok=True)
+        return {"ok": False, "reason": f"backup failed: {type(exc).__name__}: {exc}"[:200]}
     os.replace(tmp, path)
     return {"ok": True, "entries": len(toc), "backup": str(backup)}
+
+
+def _write_backup(path: Path, backup_dir: Path) -> Path:
+    """Copy `path` into `backup_dir` under a name no earlier backup holds.
+
+    The backup mirrors the original's absolute path under `backup_dir`
+    (`<backup_dir>/Users/.../Author/Title (id)/book.pdf`), because one
+    `backup_dir` serves a whole batch over a library where two books can hold a
+    file of the same name; the mirrored path also says where to restore it. A
+    second backup of the same file takes the next free `book.<n>.pdf`, and every
+    name is claimed with an exclusive create, so an existing backup is never
+    overwritten.
+    """
+    resolved = path.resolve()
+    target_dir = backup_dir.joinpath(*resolved.parent.parts[1:])
+    target_dir.mkdir(parents=True, exist_ok=True)
+    n = 0
+    while True:
+        name = path.name if n == 0 else f"{path.stem}.{n}{path.suffix}"
+        backup = target_dir / name
+        try:
+            dst = open(backup, "xb")
+        except FileExistsError:
+            n += 1
+            continue
+        # From here the name is ours, so a partial copy is ours to remove.
+        try:
+            with dst, open(path, "rb") as src:
+                shutil.copyfileobj(src, dst)
+            shutil.copystat(path, backup)
+        except BaseException:
+            backup.unlink(missing_ok=True)
+            raise
+        return backup

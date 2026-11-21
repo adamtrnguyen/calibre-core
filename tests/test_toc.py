@@ -237,7 +237,8 @@ def test_a_successful_injection_writes_the_outline_and_keeps_a_backup(tmp_path, 
             (2, "Section 1.1", 3),
         ]
 
-    backup = backups / "book.pdf"
+    backup = Path(out["backup"])
+    assert backup.is_relative_to(backups) and backup.name == "book.pdf"
     assert backup.exists()
     # The backup is the PRE-injection file, which is the only thing that makes it
     # a rollback: a copy taken after the replace would carry the new outline.
@@ -260,6 +261,67 @@ def test_the_page_text_survives_injection(tmp_path, gui_closed):
 def test_no_temp_file_is_left_behind_on_success(tmp_path, gui_closed):
     p = _pdf(tmp_path / "book.pdf")
     inject_outline(p, [{"level": 1, "title": "C", "pdf_page": 1}], tmp_path / "bak")
+    assert list(tmp_path.glob("*.tocinject.pdf")) == []
+
+
+# --------------------------------------------------------------------------
+# the backup — the only way back from a wrong outline
+# --------------------------------------------------------------------------
+
+
+def test_two_books_with_one_file_name_keep_both_originals(tmp_path, gui_closed):
+    """One `backup_dir` serves a whole batch, and in a Calibre library every book
+    has its own folder, so two books can hold a file of the same name. Each
+    backup must hold its own book's original, and its path must say which book."""
+    folder_a = tmp_path / "Author A" / "Book (1)"
+    folder_b = tmp_path / "Author B" / "Book (2)"
+    folder_a.mkdir(parents=True)
+    folder_b.mkdir(parents=True)
+    a = _pdf(folder_a / "book.pdf", text="first")
+    b = _pdf(folder_b / "book.pdf", text="second")
+    a_before, b_before = a.read_bytes(), b.read_bytes()
+    backups = tmp_path / "bak"
+
+    out_a = inject_outline(a, [{"level": 1, "title": "C", "pdf_page": 1}], backups)
+    out_b = inject_outline(b, [{"level": 1, "title": "C", "pdf_page": 1}], backups)
+
+    assert out_a["ok"] is True and out_b["ok"] is True
+    assert out_a["backup"] != out_b["backup"]
+    assert Path(out_a["backup"]).read_bytes() == a_before
+    assert Path(out_b["backup"]).read_bytes() == b_before
+    assert "Book (1)" in out_a["backup"] and "Book (2)" in out_b["backup"]
+
+
+def test_a_second_injection_never_overwrites_the_first_backup(tmp_path, gui_closed):
+    """Injecting the same book twice must not copy the already-rewritten file over
+    the backup of the true original."""
+    p = _pdf(tmp_path / "book.pdf", text="original")
+    original = p.read_bytes()
+    backups = tmp_path / "bak"
+
+    first = inject_outline(p, [{"level": 1, "title": "One", "pdf_page": 1}], backups)
+    after_first = p.read_bytes()
+    second = inject_outline(
+        p, [{"level": 1, "title": "Two", "pdf_page": 2}], backups, replace_existing=True
+    )
+
+    assert first["ok"] is True and second["ok"] is True
+    assert first["backup"] != second["backup"]
+    assert Path(first["backup"]).read_bytes() == original
+    assert Path(second["backup"]).read_bytes() == after_first
+
+
+def test_a_backup_that_cannot_be_written_leaves_the_original_in_place(tmp_path, gui_closed):
+    """With no backup there is no way back, so the original must not be replaced."""
+    p = _pdf(tmp_path / "book.pdf")
+    before = p.read_bytes()
+    not_a_dir = tmp_path / "bak"
+    not_a_dir.write_text("a file where the backup folder should be")
+
+    out = inject_outline(p, [{"level": 1, "title": "C", "pdf_page": 1}], not_a_dir)
+
+    assert out["ok"] is False and "backup failed" in out["reason"]
+    assert p.read_bytes() == before
     assert list(tmp_path.glob("*.tocinject.pdf")) == []
 
 
