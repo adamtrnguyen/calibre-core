@@ -445,6 +445,30 @@ def test_every_covered_entity_is_refused(value):
         reject_html_entities(title=value)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Ren&eacute; Girard",
+        "Ren&EACUTE; Girard",
+        "A &AMP; B",
+        "A &#38; B",
+        "A &#38 B",
+        "A &#x26; B",
+        "A &#X26; B",
+    ],
+)
+def test_any_html_character_reference_is_refused(value):
+    """Named, decimal or hexadecimal, in any case: each holds an `&` calibredb splits at."""
+    with pytest.raises(WriteBlocked):
+        reject_html_entities(authors=value)
+
+
+@pytest.mark.parametrize("value", ["AT&T", "R&D;", "Smith &Jones", "A&B"])
+def test_an_ampersand_that_is_not_a_character_reference_passes(value):
+    """`&D;` names no HTML character, so `R&D;` is literal text, not escaped text."""
+    reject_html_entities(title=value)
+
+
 def test_literal_ampersand_is_the_correct_form_and_passes():
     # This is what the caller SHOULD send, and it must not be mangled or refused:
     # calibredb splits it into two real authors, which is the intent.

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from html.entities import html5
+
 
 class WriteBlocked(Exception):
     """A gate refused the operation. Carries a machine-readable reason."""
@@ -12,7 +15,19 @@ class WriteBlocked(Exception):
         self.detail = detail or {}
 
 
-_HTML_ENTITIES = ("&amp;", "&lt;", "&gt;", "&quot;", "&#39;", "&apos;", "&nbsp;")
+# A decimal or hexadecimal reference (the `;` optional, as HTML decodes it without one),
+# or `&name;`. A named one counts only when the name, in any case, is an HTML character
+# name, so literal text such as "R&D;" is not taken for escaped text.
+_CHAR_REFERENCE = re.compile(r"&#[0-9]+;?|&#[xX][0-9a-fA-F]+;?|&([A-Za-z][A-Za-z0-9]*);")
+_NAMED_REFERENCES = frozenset(k.lower() for k in html5 if k.endswith(";"))
+
+
+def _html_entity(value: str) -> str | None:
+    """The first HTML character reference in `value`, or None."""
+    for m in _CHAR_REFERENCE.finditer(value):
+        if m.group(1) is None or f"{m.group(1).lower()};" in _NAMED_REFERENCES:
+            return m.group(0)
+    return None
 
 
 def reject_html_entities(**fields: object) -> None:
@@ -29,6 +44,10 @@ def reject_html_entities(**fields: object) -> None:
     a gate -- the same reasoning that put the GUI check and the duplicate check
     in here rather than in a caller's docstring.
 
+    Any HTML character reference is refused: named (`&eacute;`, `&AMP;`), decimal
+    (`&#38;`) or hexadecimal (`&#x26;`). An `&` that starts none, as in "A & B" or
+    "AT&T", passes.
+
     Entities arrive from scraped listings, OPF files and XML sidecars, i.e. the
     ordinary sources for this metadata, so this is the common case.
 
@@ -38,11 +57,10 @@ def reject_html_entities(**fields: object) -> None:
     for name, value in fields.items():
         if not isinstance(value, str):
             continue
-        for ent in _HTML_ENTITIES:
-            if ent in value:
-                raise WriteBlocked(
-                    f"{name!r} contains the HTML entity {ent!r} — pass literal "
-                    f"characters (a real '&', not '&amp;'). In authors '&' is the "
-                    f"separator, so this would silently create a phantom author.",
-                    {"field": name, "value": value, "entity": ent},
-                )
+        if ent := _html_entity(value):
+            raise WriteBlocked(
+                f"{name!r} contains the HTML entity {ent!r} — pass literal "
+                f"characters (a real '&', not '&amp;'). In authors '&' is the "
+                f"separator, so this would silently create a phantom author.",
+                {"field": name, "value": value, "entity": ent},
+            )
