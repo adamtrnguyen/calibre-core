@@ -45,11 +45,23 @@ dev = [
     "ty==0.0.88",
     "vulture>=2.14",
     "codespell>=2.4",
+    "deptry>=0.25.1",
+    "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.9.0",
+    "hypothesis>=6.173.2",
+    "z3-solver>=5.5.0.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers --strict-config"
+
+[tool.coverage.run]
+source = ["calibre_core"]
+
+[tool.coverage.report]
+fail_under = 85
+skip_covered = true
 
 [tool.codespell]
 # "nd" is a false positive: the ordinal-suffix regex \d+(st|nd|rd|th) that
@@ -72,7 +84,13 @@ exclude = ["scripts/golden/*"]
 # pyupgrade (UP), comprehensions (C4), a complexity ceiling (C901), absolute imports (TID252).
 # UP is checked against target-version py311 — see the requires-python note above:
 # a 3.12+ rewrite suggested here would break omni-rag, which runs on 3.11.
-select = ["E", "F", "W", "I", "B", "UP", "C4", "C901", "TID252"]
+select = [
+    "E", "F", "W", "I", "B", "UP", "C4", "C901", "TID252",
+    # High-signal Bandit security subset (fleet standard).
+    "S102", "S103", "S104", "S105", "S106", "S107", "S108", "S110", "S112", "S113",
+    "S201", "S202", "S301", "S307", "S310", "S314", "S324",
+    "S501", "S506", "S507", "S508", "S509", "S602", "S605",
+]
 
 [tool.ruff.lint.flake8-tidy-imports]
 # TID252 bans every relative import: a module names its imports from the package root.
@@ -84,6 +102,9 @@ ban-relative-imports = "all"
 # runtime — so those imports cannot precede the bootstrap that makes them
 # resolvable. Scoped to this one file; E402 stays enabled everywhere else.
 "scripts/golden_differential.py" = ["E402"]
+# Frozen pre-extraction snapshots are compared verbatim; security rules apply to live code.
+"scripts/golden/*" = ["S108", "S110", "S310"]
+"tests/*" = ["S105", "S106", "S108"]
 
 [build-system]
 requires = ["hatchling"]

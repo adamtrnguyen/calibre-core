@@ -10,7 +10,7 @@ default:
 qa:
     #!/usr/bin/env bash
     set -uo pipefail
-    names=(lint fmt-check types layers dead spell test)
+    names=(lint fmt-check types layers dead deps spell test)
     logs=$(mktemp -d "${TMPDIR:-/tmp}/qa.XXXXXX")
     trap 'rm -rf "$logs"' EXIT
     echo "== qa: ${#names[@]} checks, concurrent (${names[*]}); output replayed in that order =="
@@ -33,39 +33,49 @@ qa:
 [doc("ruff check, no fixes")]
 lint:
     @echo "== ruff check =="
-    uv run ruff check .
+    uv run --no-sync --frozen ruff check .
 
 [doc("ruff format --check: the tree stays formatted (fix with `just fix`)")]
 fmt-check:
     @echo "== ruff format --check =="
-    uv run ruff format --check .
+    uv run --no-sync --frozen ruff format --check .
 
 [doc("ty type check of src/ (pinned in the dev group)")]
 types:
     @echo "== ty =="
-    uv run ty check src/
+    uv run --no-sync --frozen ty check src/
 
 [doc("import-linter contracts (.importlinter)")]
 layers:
     @echo "== import-linter =="
-    uv run lint-imports
+    uv run --no-sync --frozen lint-imports
 
 [doc("vulture dead-code scan")]
 dead:
     @echo "== vulture =="
-    uv run vulture src/ scripts/ --min-confidence 80
+    uv run --no-sync --frozen vulture src/ scripts/ --min-confidence 80
+
+[doc("deptry dependency hygiene scan")]
+deps:
+    @echo "== deptry =="
+    uv run --no-sync --frozen deptry src
 
 # tests/ is included: the test names and docstrings carry the reasoning, so a typo there is a
 # typo in the record.
 [doc("codespell over source, tests and README")]
 spell:
     @echo "== codespell =="
-    uv run codespell src/ scripts/ tests/ README.md
+    uv run --no-sync --frozen codespell src/ scripts/ tests/ README.md
 
-[doc("pytest, the whole suite")]
+[doc("pytest, the whole suite in parallel")]
 test:
     @echo "== pytest =="
-    uv run pytest
+    uv run --no-sync --frozen pytest -n 4
+
+[doc("pytest with coverage floor enforcement")]
+coverage:
+    @echo "== coverage =="
+    uv run --no-sync --frozen pytest -n 4 --cov=calibre_core --cov-report=term-missing:skip-covered
 
 # Fixers: opt-in, never part of qa.
 [doc("rewrite in place: ruff check --fix, then ruff format")]

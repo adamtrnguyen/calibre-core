@@ -21,6 +21,12 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from hypothesis import settings as hypothesis_settings
+
+# Parallel pytest-xdist workers under concurrent `just qa` share CPU; disable
+# wall-clock Hypothesis deadlines so busy runs never flake.
+hypothesis_settings.register_profile("ci", deadline=None)
+hypothesis_settings.load_profile("ci")
 
 SCHEMA = Path(__file__).parent / "fixtures" / "schema.sql"
 
