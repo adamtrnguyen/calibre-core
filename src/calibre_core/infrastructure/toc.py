@@ -39,6 +39,17 @@ from calibre_core.domain.write_rules import WriteBlocked
 from calibre_core.infrastructure.calibredb import gui_is_open
 
 
+def _parse_level(raw: object) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return 1
+    if isinstance(raw, (int, float, str)):
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 1
+    return 1
+
+
 def sanitize_outline(entries: list[dict], page_count: int) -> list[list]:
     """Coerce agent- or parser-supplied entries into what `set_toc` accepts.
 
@@ -52,14 +63,16 @@ def sanitize_outline(entries: list[dict], page_count: int) -> list[list]:
     repaired: a bookmark with no text is unclickable, and a guessed page is worse
     than a missing one.
     """
+    if page_count < 1:
+        return []
     out: list[list] = []
     prev = 0
     for e in entries:
         title = " ".join(str(e.get("title", "")).split())
         page = e.get("pdf_page")
-        if not title or not isinstance(page, int):
+        if not title or isinstance(page, bool) or not isinstance(page, int):
             continue
-        level = max(1, int(e.get("level", 1)))
+        level = _parse_level(e.get("level", 1))
         level = 1 if not out else min(level, prev + 1)
         out.append([level, title, max(1, min(page, page_count))])
         prev = level

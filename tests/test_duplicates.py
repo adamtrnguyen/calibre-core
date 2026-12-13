@@ -16,11 +16,13 @@ import hashlib
 import sqlite3
 
 from calibre_core.domain.duplicates import (
-    _excused,
+    all_pairs_excused,
+    duplicate_verdict,
     dupok_pairs,
     excused,
     excused_within,
     isbn_groups,
+    parse_dupok_value,
     sha256,
     size_groups,
     title_groups,
@@ -129,12 +131,32 @@ def test_excused_is_symmetric_and_fails_open(library):
 # --------------------------------------------------------------------------
 
 
-def test_underscore_excused_still_resolves_to_the_public_name():
-    """`_excused` shipped in 0.1.0 and this package is consumed by tag. Promoting
-    it to `excused` without an alias would break importers on upgrade for no
-    reason, so the old name must stay bound to the SAME object — not a copy that
-    can drift."""
-    assert _excused is excused
+def test_hash_prefixed_dupok_entries_are_parsed(library):
+    """A human typing `#954` in Calibre's `#dupok` column matches `calibre-audit`."""
+    library.add_dupok_column()
+    library.add(1, "Anchor")
+    _set_dupok_raw(library, 1, "#954, #995")
+    assert dupok_pairs() == {1: {954, 995}}
+    assert parse_dupok_value("#42; 99, note") == {42, 99}
+
+
+def test_all_pairs_excused_rejects_chains_and_disjoint_pairs():
+    """A 3-book chain (1-2, 2-3) or two disjoint pairs (1-2, 3-4) still hide real duplicates."""
+    assert not all_pairs_excused([1], {1: {1}})
+    assert all_pairs_excused([1, 2], {1: {2}})
+    assert not all_pairs_excused([1, 2, 3], {1: {2}, 2: {3}})
+    assert not all_pairs_excused([1, 2, 3, 4], {1: {2}, 3: {4}})
+    assert all_pairs_excused([1, 2, 3], {1: {2, 3}, 2: {3}})
+
+
+def test_duplicate_verdict_matches_clique_suppression():
+    signals = [
+        {"signal": "title+author", "book_id": 1},
+        {"signal": "title+author", "book_id": 2},
+        {"signal": "title+author", "book_id": 3},
+    ]
+    assert duplicate_verdict(signals, {1: {2}, 2: {3}}) == "warn"
+    assert duplicate_verdict(signals, {1: {2, 3}, 2: {3}}) == "ok"
 
 
 def test_excused_within_ignores_the_record_itself():

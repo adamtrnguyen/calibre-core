@@ -80,8 +80,11 @@ def author_overlap(current: str, candidate: list[str]) -> int:
 
 
 def fetch_json(url: str, timeout: int) -> dict[str, Any]:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    scheme = urllib.parse.urlparse(url).scheme
+    if scheme not in ("https", "http"):
+        raise ValueError(f"unsupported URL scheme {scheme!r} in {url!r}")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         return json.loads(response.read().decode("utf-8"))
 
 

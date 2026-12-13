@@ -642,3 +642,37 @@ def test_add_format_refuses_missing_and_extensionless(library, tmp_path):
     noext.write_bytes(b"data")
     with pytest.raises(WriteBlocked):
         w.add_format(book_id=1, path=str(noext))
+
+
+def test_backup_db_never_overwrites_same_second_backup(library, tmp_path, monkeypatch):
+    """Two writes within the same second must preserve both backups via exclusive create."""
+    import calibre_core.infrastructure.calibredb as cdb
+
+    library.add(1, "First")
+    monkeypatch.setattr(cdb.time, "strftime", lambda fmt: "20261213-120000")
+    bk_dir = tmp_path / "backups"
+    first = Path(cdb.backup_db(str(bk_dir)))
+    first_bytes = first.read_bytes()
+    library.add(2, "Second")
+    second = Path(cdb.backup_db(str(bk_dir)))
+    assert first != second
+    assert first.read_bytes() == first_bytes
+    assert second.read_bytes() != first_bytes
+
+
+def test_check_duplicate_warns_on_non_transitive_dupok_chain(library):
+    """1 paired with 2 and 2 paired with 3 does NOT excuse 1 against 3."""
+    library.add_dupok_column()
+    for bid in (1, 2, 3):
+        library.add(bid, "Shared Title", authors="One Author")
+    library.pair_dupok(1, 2)
+    library.pair_dupok(2, 3)
+    r = check_duplicate(title="Shared Title", authors="One Author")
+    assert r["verdict"] == "warn"
+
+
+def test_openlibrary_fetch_json_rejects_non_http_schemes():
+    from calibre_core.application.openlibrary import fetch_json
+
+    with pytest.raises(ValueError, match="unsupported URL scheme"):
+        fetch_json("file:///etc/passwd", timeout=1)

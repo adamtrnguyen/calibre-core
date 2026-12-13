@@ -11,11 +11,12 @@ import os
 import re
 import sqlite3
 
-from calibre_core.domain.duplicates import dupok_pairs, excused_within, sha256
+from calibre_core.domain.duplicates import duplicate_verdict, dupok_pairs, sha256
 from calibre_core.domain.isbn import to_isbn13
 from calibre_core.domain.normalize import author_surname, dedup_key
 from calibre_core.domain.write_rules import WriteBlocked, reject_html_entities
 from calibre_core.infrastructure.calibredb import (
+    DEFAULT_BACKUP_DIR,
     backup_db,
     current_identifiers,
     merge_identifiers,
@@ -124,16 +125,7 @@ def check_duplicate(
     finally:
         con.close()
 
-    matched = {s["book_id"] for s in signals if s["signal"] == "title+author"}
-    hard = [s for s in signals if s["signal"] in ("sha256", "isbn")]
-    soft = [
-        s
-        for s in signals
-        if s["signal"] == "title+author" and not excused_within(s["book_id"], matched, pairs)
-    ]
-    maybe = [s for s in signals if s["signal"] == "size"]
-    verdict = "block" if hard else ("warn" if soft or maybe else "ok")
-    return {"verdict": verdict, "signals": signals}
+    return {"verdict": duplicate_verdict(signals, pairs), "signals": signals}
 
 
 # --------------------------------------------------------------------------
@@ -147,7 +139,7 @@ def add_book(
     authors: str,
     tags: str = "",
     isbn: str = "",
-    backup_dir: str = "/tmp/calibre-db-backups",
+    backup_dir: str = DEFAULT_BACKUP_DIR,
     force: bool = False,
 ) -> dict:
     """Add a staged file, refusing on a guaranteed duplicate."""
@@ -194,7 +186,7 @@ def add_book(
 def add_format(
     book_id: int,
     path: str,
-    backup_dir: str = "/tmp/calibre-db-backups",
+    backup_dir: str = DEFAULT_BACKUP_DIR,
     force: bool = False,
 ) -> dict:
     """Attach an additional format to an EXISTING record."""
@@ -248,7 +240,7 @@ def add_format(
 def remove_identifier(
     book_id: int,
     id_type: str,
-    backup_dir: str = "/tmp/calibre-db-backups",
+    backup_dir: str = DEFAULT_BACKUP_DIR,
 ) -> dict:
     """Drop ONE identifier type from a record, keeping the rest."""
     before = current_identifiers(book_id)
@@ -280,7 +272,7 @@ def remove_identifier(
 def set_book_metadata(
     book_id: int,
     fields: dict[str, str],
-    backup_dir: str = "/tmp/calibre-db-backups",
+    backup_dir: str = DEFAULT_BACKUP_DIR,
     force: bool = False,
 ) -> dict:
     """Set metadata fields on one record via `calibredb set_metadata --field`."""

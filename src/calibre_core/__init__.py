@@ -39,10 +39,13 @@ from calibre_core.application.writes import (
 )
 from calibre_core.domain.book import Book
 from calibre_core.domain.duplicates import (
+    all_pairs_excused,
+    duplicate_verdict,
     dupok_pairs,
     excused,
     excused_within,
     isbn_groups,
+    parse_dupok_value,
     sha256,
     size_groups,
     title_groups,
@@ -50,6 +53,7 @@ from calibre_core.domain.duplicates import (
 from calibre_core.domain.isbn import (
     clean_isbn,
     hyphenate,
+    isbnlike,
     to_isbn13,
     valid_isbn,
     valid_isbn10,
@@ -131,9 +135,12 @@ __all__ = [  # noqa: RUF022
     "size_groups",
     "isbn_groups",
     "dupok_pairs",
+    "parse_dupok_value",
     "sha256",
     "excused",
     "excused_within",
+    "all_pairs_excused",
+    "duplicate_verdict",
     # writes -- gated; shell out to calibredb, never SQL
     "WriteBlocked",
     "gui_is_open",
@@ -166,4 +173,5 @@ __all__ = [  # noqa: RUF022
     "valid_isbn13",
     "to_isbn13",
     "hyphenate",
+    "isbnlike",
 ]

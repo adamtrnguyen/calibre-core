@@ -57,3 +57,8 @@ def hyphenate(raw: str | None) -> str:
     if not c:
         return ""
     return isbnlib.mask(c) or c
+
+
+def isbnlike(raw: str | None) -> list[str]:
+    """Extract loose ISBN-like candidate substrings from raw OCR or text."""
+    return list(isbnlib.get_isbnlike(str(raw or ""), level="loose"))

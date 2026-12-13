@@ -45,6 +45,20 @@ def sha256(path: Path | str, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def parse_dupok_value(val: object) -> set[int]:
+    """Parse one `#dupok` custom-column cell into numeric book ids.
+
+    Accepts comma- or semicolon-separated ids with an optional leading `#`,
+    ignoring prose notes.
+    """
+    ids: set[int] = set()
+    for part in str(val).replace(";", ",").split(","):
+        cleaned = part.strip().lstrip("#")
+        if cleaned.isascii() and cleaned.isdigit():
+            ids.add(int(cleaned))
+    return ids
+
+
 def dupok_pairs(db: Path | None = None) -> dict[int, set[int]]:
     """book id -> ids it is explicitly allowed to duplicate.
 
@@ -71,10 +85,9 @@ def dupok_pairs(db: Path | None = None) -> dict[int, set[int]]:
     finally:
         con.close()
     for book, val in rows:
-        for part in str(val).replace(";", ",").split(","):
-            part = part.strip()
-            if part.isdigit():
-                out[book].add(int(part))
+        parsed = parse_dupok_value(val)
+        if parsed:
+            out[book].update(parsed)
     return dict(out)
 
 
@@ -93,10 +106,6 @@ def excused(a: int, b: int, pairs: dict[int, set[int]]) -> bool:
     return b in pairs.get(a, set()) or a in pairs.get(b, set())
 
 
-# The name this shipped under in 0.1.0. Kept so existing importers do not break.
-_excused = excused
-
-
 def excused_within(book_id: int, candidates: Iterable[int], pairs: dict[int, set[int]]) -> bool:
     """Is `book_id` excused against at least one OTHER member of `candidates`?
 
@@ -110,6 +119,37 @@ def excused_within(book_id: int, candidates: Iterable[int], pairs: dict[int, set
     its own signals, and self-pairing would excuse every record from everything.
     """
     return any(excused(book_id, other, pairs) for other in candidates if other != book_id)
+
+
+def all_pairs_excused(book_ids: Iterable[int], pairs: dict[int, set[int]]) -> bool:
+    """True iff `book_ids` has at least two distinct ids and every pair is excused.
+
+    A group of three or more records is suppressed only when EVERY pair within it
+    is excused — never on a non-transitive chain (1-2, 2-3 without 1-3) or two
+    disjoint pairs (1-2 and 3-4).
+    """
+    uniq = list(dict.fromkeys(book_ids))
+    return len(uniq) >= 2 and all(
+        excused(a, b, pairs) for i, a in enumerate(uniq) for b in uniq[i + 1 :]
+    )
+
+
+def duplicate_verdict(signals: list[dict], pairs: dict[int, set[int]]) -> str:
+    """Classify duplicate signals into `block`, `warn`, or `ok`.
+
+    Hard signals (`sha256`, `isbn`) always block. `title+author` signals warn
+    unless the matched records form a mutually excused `#dupok` clique of at
+    least two records, matching `title_groups` and `size_groups`. Unverified
+    `size` collisions warn.
+    """
+    if any(s["signal"] in ("sha256", "isbn") for s in signals):
+        return "block"
+    matched = {s["book_id"] for s in signals if s["signal"] == "title+author"}
+    if matched and not all_pairs_excused(matched, pairs):
+        return "warn"
+    if any(s["signal"] == "size" for s in signals):
+        return "warn"
+    return "ok"
 
 
 def title_groups(
@@ -136,11 +176,8 @@ def title_groups(
         if len(grp) < 2:
             continue
         # EVERY pair, not any: a three-book group with one excused pair still has
-        # a real duplicate in it, so it must still be reported. (`excused_within`
-        # is the ANY form, for the different question a single-record check asks.)
-        if respect_dupok and all(
-            excused(x.id, y.id, pairs) for x in grp for y in grp if x.id != y.id
-        ):
+        # a real duplicate in it, so it must still be reported.
+        if respect_dupok and all_pairs_excused((x.id for x in grp), pairs):
             continue
         groups.append(sorted(grp, key=lambda b: b.id))
     return sorted(groups, key=lambda g: g[0].id)
@@ -172,7 +209,7 @@ def size_groups(
         if len(uniq) < 2:
             continue
         ids = list(uniq)
-        if respect_dupok and all(excused(x, y, pairs) for x in ids for y in ids if x != y):
+        if respect_dupok and all_pairs_excused(ids, pairs):
             continue
         groups.append([uniq[i] for i in sorted(uniq)])
     return sorted(groups, key=lambda g: g[0].id)

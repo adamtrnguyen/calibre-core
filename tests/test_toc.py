@@ -108,6 +108,20 @@ def test_titles_have_their_whitespace_collapsed():
     assert out[0][1] == "A long title"
 
 
+def test_sanitize_outline_rejects_bool_pages_bad_levels_and_zero_page_docs():
+    """Python `bool` is an `int` subclass; `True` must never pass as page 1,
+    `level=None` must not crash, and a 0-page document has no valid target."""
+    assert sanitize_outline([{"level": 1, "title": "Ch 1", "pdf_page": True}], 10) == []
+    assert sanitize_outline([{"level": 1, "title": "Ch 1", "pdf_page": False}], 10) == []
+    assert sanitize_outline([{"level": None, "title": "Ch 1", "pdf_page": 2}], 10) == [
+        [1, "Ch 1", 2]
+    ]
+    assert sanitize_outline([{"level": "bad", "title": "Ch 1", "pdf_page": 2}], 10) == [
+        [1, "Ch 1", 2]
+    ]
+    assert sanitize_outline([{"level": 1, "title": "Ch 1", "pdf_page": 1}], 0) == []
+
+
 # --------------------------------------------------------------------------
 # has_outline — the all-empty-titles case
 # --------------------------------------------------------------------------

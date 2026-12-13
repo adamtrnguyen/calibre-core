@@ -10,6 +10,7 @@ import pytest
 from calibre_core.domain.isbn import (
     clean_isbn,
     hyphenate,
+    isbnlike,
     to_isbn13,
     valid_isbn,
     valid_isbn10,
@@ -70,3 +71,10 @@ def test_hyphenate_is_display_only():
 def test_junk_yields_empty_and_invalid(junk):
     assert clean_isbn(junk) == ""
     assert not valid_isbn(junk)
+
+
+def test_isbnlike_extracts_loose_candidates():
+    found = isbnlike(f"ISBN {YEARWORTH_13} or {HUNTER_10}")
+    assert YEARWORTH_13 in [clean_isbn(c) for c in found]
+    assert HUNTER_10 in [clean_isbn(c) for c in found]
+    assert isbnlike(None) == []

@@ -125,8 +125,9 @@ Two behaviours look like bugs and are not:
   a hashing sweep is a multi-gigabyte transfer.
 
 `#dupok` is a Calibre custom column naming ids a record is allowed to duplicate.
-Suppression is pairwise: two records must name **each other**, because a flattened
-allowlist means a book named by anyone is excused against everyone.
+Suppression is pairwise and symmetric (failing open: either record naming the other
+excuses that specific pair, never an unrelated third record); a group of three or
+more records is suppressed only when every pair within it is excused.
 
 ## Tests
 

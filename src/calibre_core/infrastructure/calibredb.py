@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from calibre_core.infrastructure.sqlite import (
 # Obsidian), and a probe of guessed ports then misses a running server and blocks
 # every write with "no content server reachable".
 SERVER_CONFIG_FILE = Path.home() / "Library" / "Preferences" / "calibre" / "server-config.txt"
+DEFAULT_BACKUP_DIR = str(Path(tempfile.gettempdir()) / "calibre-db-backups")
 _GUESSED_PORTS = (8080, 8181)
 
 _CALIBREDB_FALLBACKS = (
@@ -108,12 +110,29 @@ def _content_server_url() -> str | None:
     return None
 
 
-def backup_db(dest_dir: str = "/tmp/calibre-db-backups") -> str:
-    """Copy metadata.db aside, returning the backup path."""
-    os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, f"metadata.db.backup-{time.strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(str(db_path()), dest)
-    return dest
+def backup_db(dest_dir: str = DEFAULT_BACKUP_DIR) -> str:
+    """Copy metadata.db aside without overwriting an existing backup."""
+    target_dir = Path(dest_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    src_path = db_path()
+    base = f"metadata.db.backup-{time.strftime('%Y%m%d-%H%M%S')}"
+    n = 0
+    while True:
+        name = base if n == 0 else f"{base}.{n}"
+        dest = target_dir / name
+        try:
+            dst = open(dest, "xb")
+        except FileExistsError:
+            n += 1
+            continue
+        try:
+            with dst, open(src_path, "rb") as src:
+                shutil.copyfileobj(src, dst)
+            shutil.copystat(src_path, dest)
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+        return str(dest)
 
 
 def run_calibredb(args: list[str]) -> str:
