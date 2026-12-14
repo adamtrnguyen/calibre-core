@@ -1,5 +1,5 @@
 # Commits run the fast fixers; the whole gate, `just qa`, runs before a push. A plain
-# `uvx pre-commit install` installs both hook types (default_install_hook_types).
+# `prek install -f` (or `uvx prek install -f`) installs both hook types (default_install_hook_types).
 default_install_hook_types: [pre-commit, pre-push]
 default_stages: [pre-commit]
 
@@ -40,8 +40,8 @@ repos:
         pass_filenames: false
         files: ^(pyproject\.toml|uv\.lock)$
       # THE GATE ITSELF -- `just qa`, not a list of what qa contains, so hook and gate cannot
-      # disagree. On pre-push because the tests are most of the cost. Through `just`: a bare
-      # `uv run pytest` fails to spawn under `uvx pre-commit`.
+      # disagree. On pre-push because the tests are most of the cost. Through `just` so hook
+      # and gate share one invocation path.
       - id: qa
         name: just qa
         entry: just qa

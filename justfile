@@ -96,10 +96,9 @@ test-pdf:
 audit:
     uv lock --check
 
-# pre-commit is not a dev dependency anywhere in the suite, so it is run through
-# uvx rather than `uv run` (which fails with "Failed to spawn: pre-commit").
+# Install git hooks with prek (Rust drop-in for pre-commit).
 setup-hooks:
-    uvx pre-commit install
+    uvx prek install -f
 
 clean:
     rm -rf .pytest_cache .ruff_cache .ty_cache .import_linter_cache
