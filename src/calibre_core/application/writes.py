@@ -14,7 +14,11 @@ import sqlite3
 from calibre_core.domain.duplicates import duplicate_verdict, dupok_pairs, sha256
 from calibre_core.domain.isbn import to_isbn13
 from calibre_core.domain.normalize import author_surname, dedup_key
-from calibre_core.domain.write_rules import WriteBlocked, reject_html_entities
+from calibre_core.domain.write_rules import (
+    WriteBlocked,
+    enforce_metadata_write_rules,
+    reject_html_entities,
+)
 from calibre_core.infrastructure.calibredb import (
     DEFAULT_BACKUP_DIR,
     backup_db,
@@ -276,21 +280,7 @@ def set_book_metadata(
     force: bool = False,
 ) -> dict:
     """Set metadata fields on one record via `calibredb set_metadata --field`."""
-    reject_html_entities(**fields)
-
-    lowered = {k.lower() for k in fields}
-    if "authors" in lowered:
-        raise WriteBlocked(
-            "refusing to set 'authors' — that moves the book to a different author "
-            "directory, not just a rename; use the Calibre GUI",
-            {"fields": ["authors"]},
-        )
-    if "title" in lowered and not force:
-        raise WriteBlocked(
-            "setting 'title' renames the on-disk directory — pass force=True once you "
-            "have read what goes stale (see this function's docstring)",
-            {"fields": ["title"], "hint": "force=True"},
-        )
+    enforce_metadata_write_rules(fields, force=force)
     fields = dict(fields)
     merged_note = None
     for key in [k for k in fields if k.lower() == "identifiers"]:

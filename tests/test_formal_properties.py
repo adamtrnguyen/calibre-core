@@ -31,7 +31,13 @@ from calibre_core.domain.isbn import (
     valid_isbn13,
 )
 from calibre_core.domain.normalize import dedup_key, norm
-from calibre_core.domain.write_rules import _NAMED_REFERENCES, WriteBlocked, reject_html_entities
+from calibre_core.domain.write_rules import (
+    _NAMED_REFERENCES,
+    WriteBlocked,
+    calibredb_target_decision,
+    metadata_write_block_reason,
+    reject_html_entities,
+)
 from calibre_core.infrastructure.toc import sanitize_outline
 
 # --------------------------------------------------------------------------
@@ -160,12 +166,13 @@ def test_z3_dupok_verdict_equivalence_and_non_transitivity():
 
 
 def test_z3_write_gate_authorization_matrix():
-    """Lift the write-gate authorization rules for `set_book_metadata` + `run_calibredb`
-    into Z3 and verify every safety invariant with satisfiable assumptions and
-    negative controls.
+    """Lift the REAL production write-gate functions (`metadata_write_block_reason`
+    + `calibredb_target_decision`, called by `set_book_metadata` and `run_calibredb`)
+    directly into Z3 over all 2^8 boolean combinations and prove every safety
+    invariant with satisfiable assumptions and negative controls.
     """
 
-    def python_allows_write(
+    def real_allows_write(
         is_configured: bool,
         gui_open: bool,
         override_db: bool,
@@ -175,15 +182,20 @@ def test_z3_write_gate_authorization_matrix():
         force: bool,
         has_html_entity: bool,
     ) -> bool:
-        if has_html_entity:
-            return False
+        fields: dict[str, object] = {"tags": "a &amp; b" if has_html_entity else "math"}
         if touches_authors:
+            fields["authors"] = "Author Name"
+        if touches_title:
+            fields["title"] = "Book Title"
+        if metadata_write_block_reason(fields, force=force) is not None:
             return False
-        if touches_title and not force:
-            return False
-        if not is_configured and (gui_open or override_db):
-            return False
-        return not (gui_open and not has_server)
+        allowed_target, _ = calibredb_target_decision(
+            is_configured=is_configured,
+            gui_open=gui_open,
+            override_db="/live/metadata.db" if override_db else None,
+            server_url="http://localhost:8081/#Live" if has_server else None,
+        )
+        return allowed_target
 
     (
         is_configured,
@@ -208,7 +220,7 @@ def test_z3_write_gate_authorization_matrix():
         force,
         has_html_entity,
     ]
-    allowed = _z3_lift_bool(vars_, python_allows_write)
+    allowed = _z3_lift_bool(vars_, real_allows_write)
 
     # Satisfiable-assumption check: both safe writes and blocked writes exist.
     s = z3.Solver()
@@ -228,12 +240,11 @@ def test_z3_write_gate_authorization_matrix():
         s.add(allowed, bad)
         assert s.check() == z3.unsat
 
-    # Negative control: dropping the `touches_authors` guard permits an unsafe write (`sat`).
+    # Negative control: bypassing the `authors` check in the lifted predicate allows
+    # an unsafe `touches_authors` write (`sat`).
     weak_allowed = _z3_lift_bool(
         vars_,
-        lambda ic, go, od, hs, _ta, tt, f, he: python_allows_write(
-            ic, go, od, hs, False, tt, f, he
-        ),
+        lambda ic, go, od, hs, _ta, tt, f, he: real_allows_write(ic, go, od, hs, False, tt, f, he),
     )
     s = z3.Solver()
     s.add(weak_allowed, touches_authors)

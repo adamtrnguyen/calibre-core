@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from calibre_core.domain.write_rules import WriteBlocked
+from calibre_core.domain.write_rules import WriteBlocked, calibredb_target_decision
 from calibre_core.infrastructure.sqlite import (
     configured_library,
     connect,
@@ -137,34 +137,24 @@ def backup_db(dest_dir: str = DEFAULT_BACKUP_DIR) -> str:
 
 def run_calibredb(args: list[str]) -> str:
     """Execute a calibredb command, routing through the content server if needed."""
-    lib_target = str(library_path())
-    # A write aimed at any library but the configured one lands in the live database whenever
-    # Calibre redirects it: the content server writes to its own library, and an override
-    # (macos-env.txt, read by every binary in calibre.app) wins over --with-library.
-    if library_path().resolve() != configured_library().resolve():
-        redirect = (
-            "the GUI is open and the content server writes to its own library"
-            if gui_is_open()
-            else f"calibredb would write {override_db_path()} (database override)"
-            if override_db_path()
+    is_configured = library_path().resolve() == configured_library().resolve()
+    is_open = gui_is_open()
+    override = override_db_path() if (not is_configured and not is_open) else None
+    server_url = _content_server_url() if (is_configured and is_open) else None
+    allowed, target_or_reason = calibredb_target_decision(
+        is_configured=is_configured,
+        gui_open=is_open,
+        override_db=str(override) if override else None,
+        server_url=server_url,
+    )
+    if not allowed:
+        detail = (
+            {"target": str(library_path()), "configured": str(configured_library())}
+            if not is_configured
             else None
         )
-        if redirect:
-            raise WriteBlocked(
-                f"the target is not the configured library and {redirect} — refusing",
-                {"target": str(library_path()), "configured": str(configured_library())},
-            )
-    if gui_is_open():
-        server_url = _content_server_url()
-        if server_url:
-            lib_target = server_url
-        else:
-            raise WriteBlocked(
-                "Calibre GUI is open and no content server with local-write is "
-                "reachable. Either close the GUI, or enable the content server: "
-                "Preferences → Sharing over the net → Advanced → enable local write, "
-                "then Connect/share → Start Content server."
-            )
+        raise WriteBlocked(target_or_reason, detail)
+    lib_target = target_or_reason or str(library_path())
     r = subprocess.run(
         [calibredb_path(), *args, "--with-library", lib_target],
         capture_output=True,
