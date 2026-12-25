@@ -8,7 +8,9 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
+        exclude: ^scripts/golden/
       - id: end-of-file-fixer
+        exclude: ^scripts/golden/
       - id: check-yaml
       - id: check-toml
       - id: check-added-large-files
@@ -25,13 +27,14 @@ repos:
         args: [--fix]
       - id: ruff-format
 
-  - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.18.4
-    hooks:
-      - id: gitleaks
-
   - repo: local
     hooks:
+      - id: gitleaks
+        name: gitleaks secret scan (staged changes)
+        entry: gitleaks protect --staged --no-banner --config .gitleaks.toml
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
       # uv.lock must stay consistent with pyproject.toml.
       - id: uv-lock-check
         name: uv-lock consistency

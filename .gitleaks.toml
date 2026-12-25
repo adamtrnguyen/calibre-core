@@ -1,0 +1,10 @@
+title = "calibre-core secret scan"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Non-repo/untracked runtime directories, venvs, and tooling caches"
+paths = [
+    '''(^|/)(\.env(\..*)?|\.venv|node_modules|\.git|\.pytest_cache|\.ruff_cache|\.ty_cache|\.mypy_cache|\.grimp_cache|\.import_linter_cache|\.complexipy_cache|\.hypothesis|htmlcov)(/|$)''',
+]

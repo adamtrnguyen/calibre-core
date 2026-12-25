@@ -13,6 +13,10 @@ dist/
 .ruff_cache/
 .ty_cache/
 .mypy_cache/
+.grimp_cache/
+.import_linter_cache/
+.complexipy_cache/
+.hypothesis/
 .coverage
 htmlcov/
 

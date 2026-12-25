@@ -21,11 +21,29 @@ forbidden_modules =
 [importlinter:contract:layers]
 name = internal layers flow downward (interface -> application -> infrastructure -> domain)
 type = layers
+containers =
+    calibre_core
 layers =
-    calibre_core.interface
-    calibre_core.application
-    calibre_core.infrastructure
+    interface
+    application
+    infrastructure
+    domain
+exhaustive = true
+
+[importlinter:contract:domain-is-pure]
+name = Domain is pure (zero sqlite3, subprocess, socket, http, urllib, shutil, os, fitz)
+type = forbidden
+source_modules =
     calibre_core.domain
+forbidden_modules =
+    sqlite3
+    subprocess
+    socket
+    http
+    urllib
+    shutil
+    os
+    fitz
 
 [importlinter:contract:acyclic-siblings]
 name = no import cycles among sibling modules inside any calibre_core package

@@ -50,17 +50,24 @@ dev = [
     "pytest-xdist>=3.9.0",
     "hypothesis>=6.173.2",
     "z3-solver>=5.5.0.0",
+    "complexipy>=9.0.0",
+    "pytest-socket>=0.8.1",
+    "pytest-randomly>=5.1.0",
+    "grimp>=3.15",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers --strict-config"
+addopts = "-q --tb=short --strict-markers --strict-config --disable-socket"
+tmp_path_retention_policy = "failed"
 
 [tool.coverage.run]
 source = ["calibre_core"]
+branch = true
 
 [tool.coverage.report]
 fail_under = 85
+show_missing = true
 skip_covered = true
 
 [tool.codespell]
@@ -72,6 +79,7 @@ ignore-words-list = "nd"
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+src = ["src", "tests", "scripts"]
 # Excludes apply even to files a pre-commit hook names explicitly.
 force-exclude = true
 
@@ -85,7 +93,12 @@ exclude = ["scripts/golden/*"]
 # UP is checked against target-version py311 — see the requires-python note above:
 # a 3.12+ rewrite suggested here would break omni-rag, which runs on 3.11.
 select = [
-    "E", "F", "W", "I", "B", "UP", "C4", "C901", "TID252",
+    "E", "F", "W", "I", "B", "BLE001", "UP", "C4", "C901", "DTZ",
+    "TID251", "TID252",
+    "RUF006", "RUF012", "RUF028",
+    "TRY201", "TRY203", "TRY400", "TRY401",
+    "LOG", "G", "ASYNC", "FURB",
+    "PT011", "PT012", "PT017", "PT019", "PT022", "PT030",
     # High-signal Bandit security subset (fleet standard).
     "S102", "S103", "S104", "S105", "S106", "S107", "S108", "S110", "S112", "S113",
     "S201", "S202", "S301", "S307", "S310", "S314", "S324",
@@ -96,6 +109,9 @@ select = [
 # TID252 bans every relative import: a module names its imports from the package root.
 ban-relative-imports = "all"
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Protocol".msg = "Avoid Protocol slop: use explicit abc.ABC interfaces or plain Callable types."
+
 [tool.ruff.lint.per-file-ignores]
 # The differential harness imports the FROZEN pre-extraction baseline from
 # `scripts/golden/` and the package from `src/`, and puts both on `sys.path` at
@@ -104,7 +120,32 @@ ban-relative-imports = "all"
 "scripts/golden_differential.py" = ["E402"]
 # Frozen pre-extraction snapshots are compared verbatim; security rules apply to live code.
 "scripts/golden/*" = ["S108", "S110", "S310"]
-"tests/*" = ["S105", "S106", "S108"]
+"tests/*" = ["DTZ001", "S105", "S106", "S108"]
+
+[tool.ty.environment]
+root = ["src", "scripts", "tests"]
+
+[tool.ty.rules]
+unused-awaitable = "error"
+possibly-missing-attribute = "error"
+possibly-unresolved-reference = "error"
+division-by-zero = "error"
+blanket-ignore-comment = "error"
+redundant-cast = "error"
+redundant-condition = "error"
+unused-ignore-comment = "error"
+unused-type-ignore-comment = "error"
+truthiness-test-of-callable = "error"
+unresolved-global = "error"
+disjoint-cast = "error"
+unsound-assignment = "error"
+
+[tool.deptry]
+known_first_party = ["calibre_core"]
+
+[tool.vulture]
+min_confidence = 80
+paths = ["src", "scripts"]
 
 [build-system]
 requires = ["hatchling"]
