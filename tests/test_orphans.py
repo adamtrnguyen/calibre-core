@@ -173,3 +173,12 @@ def test_a_wholly_missing_directory_is_not_reported_as_case_drift(library):
     con.commit()
     con.close()
     assert path_case_drift() == []
+
+
+def test_case_drift_skips_empty_paths_and_non_directory_parents(library):
+    """Empty `books.path` and a path component that hits a regular file are skipped cleanly."""
+    library.add(1, "Empty Path", path="")
+    blocker = library.root / "NotADir"
+    blocker.write_text("file, not folder")
+    library.add(2, "Blocked", path="NotADir/Child (2)", on_disk=False)
+    assert path_case_drift() == []

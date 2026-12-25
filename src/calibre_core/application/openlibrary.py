@@ -33,6 +33,8 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from abc import ABC, abstractmethod
+from collections.abc import Callable
 from concurrent import futures
 from pathlib import Path
 from typing import Any
@@ -52,7 +54,10 @@ def title_similarity(left: str, right: str) -> float:
     """Ratio over NORMALISED titles, so casing, accents and punctuation don't
     count as differences — that is what `norm` is for, and comparing raw strings
     scored `Pólya` against `Polya` as a mismatch."""
-    return difflib.SequenceMatcher(None, norm(left), norm(right)).ratio()
+    a, b = norm(left), norm(right)
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
 
 
 def split_authors(value: str) -> list[str]:
@@ -88,7 +93,38 @@ def fetch_json(url: str, timeout: int) -> dict[str, Any]:
         return json.loads(response.read().decode("utf-8"))
 
 
-class OpenLibraryClient:
+def _parse_edition(isbn: str, data: dict[str, Any], authors: list[str]) -> dict[str, Any]:
+    publishers = [str(p).strip() for p in data.get("publishers") or [] if str(p).strip()]
+    languages = [
+        str(lang.get("key", "")).removeprefix("/languages/")
+        for lang in data.get("languages") or []
+        if isinstance(lang, dict)
+    ]
+    return {
+        "isbn": isbn,
+        "openlibrary_key": data.get("key") or "",
+        "title": data.get("title") or "",
+        "subtitle": data.get("subtitle") or "",
+        "full_title": data.get("full_title") or "",
+        "authors": authors,
+        "publishers": list(dict.fromkeys(publishers)),
+        "publish_date": data.get("publish_date") or "",
+        "number_of_pages": data.get("number_of_pages"),
+        "languages": sorted({lang for lang in languages if lang}),
+        "isbn_10": data.get("isbn_10") or [],
+        "isbn_13": data.get("isbn_13") or [],
+    }
+
+
+class EditionLookup(ABC):
+    """Interface for looking up an edition record by ISBN."""
+
+    @abstractmethod
+    def edition(self, isbn: str) -> dict[str, Any]:
+        """Return Open Library edition fields for `isbn`, or `{'isbn': ..., 'error': ...}`."""
+
+
+class OpenLibraryClient(EditionLookup):
     """Edition lookups, with author names resolved and cached.
 
     Open Library's edition JSON gives authors as `/authors/OL123A` keys, not
@@ -131,26 +167,34 @@ class OpenLibraryClient:
 
         author_keys = [a.get("key", "") for a in data.get("authors") or [] if isinstance(a, dict)]
         authors = [name for key in author_keys if (name := self.author_name(key))]
-        publishers = [str(p).strip() for p in data.get("publishers") or [] if str(p).strip()]
-        languages = [
-            str(lang.get("key", "")).removeprefix("/languages/")
-            for lang in data.get("languages") or []
-            if isinstance(lang, dict)
-        ]
-        return {
-            "isbn": isbn,
-            "openlibrary_key": data.get("key") or "",
-            "title": data.get("title") or "",
-            "subtitle": data.get("subtitle") or "",
-            "full_title": data.get("full_title") or "",
-            "authors": authors,
-            "publishers": list(dict.fromkeys(publishers)),
-            "publish_date": data.get("publish_date") or "",
-            "number_of_pages": data.get("number_of_pages"),
-            "languages": sorted({lang for lang in languages if lang}),
-            "isbn_10": data.get("isbn_10") or [],
-            "isbn_13": data.get("isbn_13") or [],
-        }
+        return _parse_edition(isbn, data, authors)
+
+
+def _existing_isbn_row(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": record["id"],
+        "title": record.get("title") or "",
+        "authors": record.get("authors") or "",
+        "isbn": record.get("isbn") or "",
+        "source": "existing-calibre-isbn",
+        "issues": record.get("issues") or [],
+    }
+
+
+def _scan_candidate_row(scan: dict[str, Any], *, include_multi: bool) -> dict[str, Any] | None:
+    isbns = scan.get("isbns") or []
+    if len(isbns) != 1 and not (include_multi and isbns):
+        return None
+    source = "pdf-scan-single-isbn" if len(isbns) == 1 else "pdf-scan-multi-isbn-first"
+    return {
+        "id": scan["id"],
+        "title": scan.get("title") or "",
+        "authors": scan.get("authors") or "",
+        "isbn": isbns[0],
+        "all_found_isbns": isbns,
+        "source": source,
+        "issues": ["missing-isbn"],
+    }
 
 
 def candidate_rows(report: dict[str, Any], include_multi: bool = False) -> list[dict[str, Any]]:
@@ -166,38 +210,18 @@ def candidate_rows(report: dict[str, Any], include_multi: bool = False) -> list[
     then simply wrong. `include_multi` takes the first anyway and labels the row
     `pdf-scan-multi-isbn-first` so the guess stays visible downstream.
     """
-    rows: dict[int, dict[str, Any]] = {}
-    for record in report.get("safe_existing_isbn_lookup") or []:
-        rows[int(record["id"])] = {
-            "id": record["id"],
-            "title": record.get("title") or "",
-            "authors": record.get("authors") or "",
-            "isbn": record.get("isbn") or "",
-            "source": "existing-calibre-isbn",
-            "issues": record.get("issues") or [],
-        }
-
+    rows: dict[int, dict[str, Any]] = {
+        int(record["id"]): _existing_isbn_row(record)
+        for record in report.get("safe_existing_isbn_lookup") or []
+    }
     for scan in report.get("isbn_scan") or []:
-        isbns = scan.get("isbns") or []
-        if len(isbns) == 1 or (include_multi and isbns):
-            rows.setdefault(
-                int(scan["id"]),
-                {
-                    "id": scan["id"],
-                    "title": scan.get("title") or "",
-                    "authors": scan.get("authors") or "",
-                    "isbn": isbns[0],
-                    "all_found_isbns": isbns,
-                    "source": (
-                        "pdf-scan-single-isbn" if len(isbns) == 1 else "pdf-scan-multi-isbn-first"
-                    ),
-                    "issues": ["missing-isbn"],
-                },
-            )
+        row = _scan_candidate_row(scan, include_multi=include_multi)
+        if row is not None:
+            rows.setdefault(int(row["id"]), row)
     return list(rows.values())
 
 
-def enrich(row: dict[str, Any], client: OpenLibraryClient) -> dict[str, Any]:
+def enrich(row: dict[str, Any], client: EditionLookup) -> dict[str, Any]:
     """Look one row up and score the match.
 
     The title is compared against every form Open Library offers — `title`,
@@ -219,7 +243,10 @@ def enrich(row: dict[str, Any], client: OpenLibraryClient) -> dict[str, Any]:
     titles = [edition.get("title") or "", edition.get("full_title") or ""]
     if edition.get("subtitle"):
         titles.append(f"{edition.get('title', '')}: {edition['subtitle']}")
-    best_title_score = max(title_similarity(row["title"], title) for title in titles if title)
+    best_title_score = max(
+        (title_similarity(row["title"], title) for title in titles if title),
+        default=0.0,
+    )
     overlap = author_overlap(row["authors"], edition.get("authors") or [])
     result["title_similarity"] = round(best_title_score, 3)
     result["author_overlap"] = overlap
@@ -236,7 +263,8 @@ def build(
     workers: int = 4,
     limit: int = 0,
     include_multi: bool = False,
-    on_progress: Any = None,
+    on_progress: Callable[[int, int], Any] | None = None,
+    client: EditionLookup | None = None,
 ) -> dict[str, Any]:
     """Enrich every candidate in `audit_report`, concurrently.
 
@@ -248,10 +276,10 @@ def build(
     if limit > 0:
         rows = rows[:limit]
 
-    client = OpenLibraryClient(timeout=timeout)
+    lookup = client if client is not None else OpenLibraryClient(timeout=timeout)
     candidates: list[dict[str, Any]] = []
     with futures.ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        pending = [executor.submit(enrich, row, client) for row in rows]
+        pending = [executor.submit(enrich, row, lookup) for row in rows]
         for i, future in enumerate(futures.as_completed(pending), start=1):
             candidates.append(future.result())
             if on_progress and (i == 1 or i == len(rows) or i % 25 == 0):

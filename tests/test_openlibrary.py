@@ -7,13 +7,33 @@ judged to be the book we hold — not whether urllib works.
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.error
+
 import pytest
 
 from calibre_core.application import openlibrary as ol
 
 
-class FakeClient:
-    """Returns whatever edition JSON the test supplies, keyed by ISBN."""
+class FakeHttpResponse:
+    """In-memory urllib response double for offline fetch_json tests."""
+
+    def __init__(self, payload: dict):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> FakeHttpResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+class FakeClient(ol.EditionLookup):
+    """Typed fake EditionLookup returning canned edition JSON keyed by ISBN."""
 
     def __init__(self, editions: dict[str, dict]):
         self.editions = editions
@@ -39,6 +59,21 @@ def test_title_similarity_ignores_accents_and_case():
     than a different book."""
     assert ol.title_similarity("How to Solve It", "how to solve it") == 1.0
     assert ol.title_similarity("Pólya", "Polya") == 1.0
+
+
+def test_title_similarity_is_zero_when_either_normalised_title_is_empty():
+    """Two empty or punctuation-only titles must never score 1.0."""
+    assert ol.title_similarity("", "") == 0.0
+    assert ol.title_similarity("???", "---") == 0.0
+    assert ol.title_similarity("Statistical Rethinking", "...") == 0.0
+
+
+def test_enrich_handles_edition_with_no_titles():
+    """An Open Library edition with empty title/full_title/subtitle must not crash."""
+    row = {"id": 1, "title": "A Book", "authors": "An Author", "isbn": "x"}
+    out = ol.enrich(row, FakeClient({"x": {"authors": ["An Author"]}}))
+    assert out["status"] == "review-title-author"
+    assert out["title_similarity"] == 0.0
 
 
 def test_the_best_of_every_title_form_is_used():
@@ -198,7 +233,7 @@ def test_an_empty_report_yields_no_candidates():
 # --------------------------------------------------------------------------
 
 
-def test_build_sorts_strong_candidates_first_and_is_stable(monkeypatch):
+def test_build_sorts_strong_candidates_first_and_is_stable():
     """Sorted by (status, id): `lookup-error` < `review-title-author` <
     `strong-candidate` alphabetically, so the sort is explicitly BY NAME and this
     test pins the resulting order rather than assuming it. Stability matters
@@ -207,7 +242,6 @@ def test_build_sorts_strong_candidates_first_and_is_stable(monkeypatch):
         "a": _edition(title="Exact Match", authors=["Ann Author"]),
         "b": _edition(title="Something Else Entirely", authors=["Zed"]),
     }
-    monkeypatch.setattr(ol, "OpenLibraryClient", lambda timeout: FakeClient(editions))
     report = {
         "safe_existing_isbn_lookup": [
             {"id": 2, "title": "Exact Match", "authors": "Ann Author", "isbn": "a", "issues": []},
@@ -221,7 +255,7 @@ def test_build_sorts_strong_candidates_first_and_is_stable(monkeypatch):
             {"id": 3, "title": "Gone", "authors": "Ann Author", "isbn": "zzz", "issues": []},
         ]
     }
-    out = ol.build(report, workers=2)
+    out = ol.build(report, workers=2, client=FakeClient(editions))
     assert [(r["status"], r["id"]) for r in out["candidates"]] == [
         ("lookup-error", 3),
         ("review-title-author", 1),
@@ -235,30 +269,28 @@ def test_build_sorts_strong_candidates_first_and_is_stable(monkeypatch):
     }
 
 
-def test_build_respects_the_limit(monkeypatch):
-    monkeypatch.setattr(ol, "OpenLibraryClient", lambda timeout: FakeClient({}))
+def test_build_respects_the_limit():
     report = {
         "safe_existing_isbn_lookup": [
             {"id": i, "title": "T", "authors": "A", "isbn": f"i{i}", "issues": []}
             for i in range(1, 6)
         ]
     }
-    assert ol.build(report, limit=2)["summary"]["input_candidates"] == 2
+    assert ol.build(report, limit=2, client=FakeClient({}))["summary"]["input_candidates"] == 2
 
 
-def test_progress_is_optional(monkeypatch):
+def test_progress_is_optional():
     """`build` is also called as a library function; a hard-coded print would
     write to a caller's stdout."""
-    monkeypatch.setattr(ol, "OpenLibraryClient", lambda timeout: FakeClient({}))
     seen: list[tuple[int, int]] = []
     report = {
         "safe_existing_isbn_lookup": [
             {"id": 1, "title": "T", "authors": "A", "isbn": "x", "issues": []}
         ]
     }
-    ol.build(report, on_progress=lambda i, n: seen.append((i, n)))
+    ol.build(report, on_progress=lambda i, n: seen.append((i, n)), client=FakeClient({}))
     assert seen == [(1, 1)]
-    ol.build(report)  # no callback -> no output, no crash
+    ol.build(report, client=FakeClient({}))  # no callback -> no output, no crash
 
 
 # --------------------------------------------------------------------------
@@ -393,3 +425,116 @@ def test_punctuation_only_author_fields_do_not_match_each_other():
     two records that name no author at all."""
     assert ol.author_overlap("", [""]) == 0
     assert ol.author_overlap("...", ["???"]) == 0
+
+
+# --------------------------------------------------------------------------
+# HTTP adapter & OpenLibraryClient — offline with typed doubles
+# --------------------------------------------------------------------------
+
+
+def test_fetch_json_rejects_non_http_schemes():
+    with pytest.raises(ValueError, match="unsupported URL scheme"):
+        ol.fetch_json("file:///etc/passwd", timeout=1)
+    with pytest.raises(ValueError, match="unsupported URL scheme"):
+        ol.fetch_json("ftp://openlibrary.org/isbn/1.json", timeout=1)
+
+
+def test_fetch_json_sends_user_agent_and_parses_utf8_payload(monkeypatch):
+    seen: dict[str, object] = {}
+
+    def fake_urlopen(request, timeout: int):
+        seen["url"] = request.full_url
+        seen["ua"] = request.get_header("User-agent")
+        seen["timeout"] = timeout
+        return FakeHttpResponse({"title": "Pólya"})
+
+    monkeypatch.setattr(ol.urllib.request, "urlopen", fake_urlopen)
+    data = ol.fetch_json("https://openlibrary.org/isbn/9780691164076.json", timeout=7)
+    assert data == {"title": "Pólya"}
+    assert seen == {
+        "url": "https://openlibrary.org/isbn/9780691164076.json",
+        "ua": ol.USER_AGENT,
+        "timeout": 7,
+    }
+
+
+def test_client_author_name_handles_empty_caches_hits_and_swallows_errors(monkeypatch):
+    calls: list[str] = []
+
+    def fake_fetch(url: str, timeout: int) -> dict:
+        calls.append(url)
+        if url.endswith("/authors/OL1A.json"):
+            return {"name": "Donald E. Knuth"}
+        raise OSError("temporary failure")
+
+    monkeypatch.setattr(ol, "fetch_json", fake_fetch)
+    client = ol.OpenLibraryClient(timeout=5)
+
+    assert client.author_name("") == ""
+    assert calls == []
+
+    assert client.author_name("/authors/OL1A") == "Donald E. Knuth"
+    assert client.author_name("/authors/OL1A") == "Donald E. Knuth"
+    assert calls == [f"{ol.OPENLIBRARY}/authors/OL1A.json"]
+
+    assert client.author_name("/authors/OL_BAD") == ""
+    assert client.author_name("/authors/OL_BAD") == ""
+    assert len(calls) == 2
+
+
+def test_client_edition_normalises_fields_and_handles_http_and_generic_errors(monkeypatch):
+    responses: dict[str, dict | Exception] = {
+        f"{ol.OPENLIBRARY}/isbn/9780262035613.json": {
+            "key": "/books/OL1M",
+            "title": "Deep Learning",
+            "subtitle": "Adaptive Computation",
+            "full_title": "Deep Learning: Adaptive Computation",
+            "authors": [{"key": "/authors/OL1A"}, "malformed-entry", {"key": ""}],
+            "publishers": ["MIT Press", "  ", "MIT Press", "Bradford Books"],
+            "publish_date": "2016",
+            "number_of_pages": 800,
+            "languages": [{"key": "/languages/eng"}, {"key": "/languages/fre"}, "bad"],
+            "isbn_10": ["0262035618"],
+            "isbn_13": ["9780262035613"],
+        },
+        f"{ol.OPENLIBRARY}/authors/OL1A.json": {"name": "Ian Goodfellow"},
+        f"{ol.OPENLIBRARY}/isbn/0000000000.json": urllib.error.HTTPError(
+            "https://openlibrary.org/isbn/0000000000.json",
+            404,
+            "Not Found",
+            {},  # type: ignore[arg-type]
+            io.BytesIO(b""),
+        ),
+        f"{ol.OPENLIBRARY}/isbn/1111111111.json": OSError("network down"),
+    }
+
+    def fake_fetch(url: str, timeout: int) -> dict:
+        val = responses[url]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    monkeypatch.setattr(ol, "fetch_json", fake_fetch)
+    client = ol.OpenLibraryClient(timeout=5)
+
+    ed = client.edition("9780262035613")
+    assert ed == {
+        "isbn": "9780262035613",
+        "openlibrary_key": "/books/OL1M",
+        "title": "Deep Learning",
+        "subtitle": "Adaptive Computation",
+        "full_title": "Deep Learning: Adaptive Computation",
+        "authors": ["Ian Goodfellow"],
+        "publishers": ["MIT Press", "Bradford Books"],
+        "publish_date": "2016",
+        "number_of_pages": 800,
+        "languages": ["eng", "fre"],
+        "isbn_10": ["0262035618"],
+        "isbn_13": ["9780262035613"],
+    }
+
+    assert client.edition("0000000000") == {"isbn": "0000000000", "error": "http 404"}
+    assert client.edition("1111111111") == {
+        "isbn": "1111111111",
+        "error": "OSError: network down",
+    }

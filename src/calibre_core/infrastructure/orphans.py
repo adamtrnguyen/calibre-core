@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from calibre_core.infrastructure.paths import book_id_from_dir
+from calibre_core.infrastructure.records import load_books
 from calibre_core.infrastructure.sqlite import connect, library_path
 
 BOOK_SUFFIXES = (".pdf", ".epub", ".djvu", ".mobi", ".azw3", ".cbz", ".cbr", ".txt")
@@ -50,14 +51,34 @@ def orphan_dirs(db: Path | None = None) -> list[dict]:
 
 def missing_formats(db: Path | None = None) -> list[dict]:
     """Format rows whose file is not on disk — the reverse of an orphan."""
-    from calibre_core.infrastructure.records import load_books
+    return [
+        {"id": b.id, "title": b.title, "missing": str(p)}
+        for b in load_books(db)
+        for p in b.formats
+        if not p.exists()
+    ]
 
-    out = []
-    for b in load_books(db):
-        for p in b.formats:
-            if not p.exists():
-                out.append({"id": b.id, "title": b.title, "missing": str(p)})
-    return out
+
+def _first_case_drift(lib: Path, bid: int, title: str, rel: str) -> dict | None:
+    cur = lib
+    for part in Path(rel).parts:
+        if not cur.is_dir():
+            return None
+        names = {p.name for p in cur.iterdir()}
+        if part in names:
+            cur = cur / part
+            continue
+        ci = [n for n in names if n.casefold() == part.casefold()]
+        if ci:
+            return {
+                "id": bid,
+                "title": title,
+                "expected": part,
+                "on_disk": ci[0],
+                "parent": str(cur.relative_to(lib)) or ".",
+            }
+        return None
+    return None
 
 
 def path_case_drift(db: Path | None = None) -> list[dict]:
@@ -73,29 +94,8 @@ def path_case_drift(db: Path | None = None) -> list[dict]:
         rows = con.execute("SELECT id, title, path FROM books").fetchall()
     finally:
         con.close()
-    out = []
+    out: list[dict] = []
     for bid, title, rel in rows:
-        parts = Path(rel).parts
-        if not parts:
-            continue
-        cur = lib
-        for part in parts:
-            if not cur.is_dir():
-                break
-            names = {p.name for p in cur.iterdir()}
-            if part in names:
-                cur = cur / part
-                continue
-            ci = [n for n in names if n.casefold() == part.casefold()]
-            if ci:
-                out.append(
-                    {
-                        "id": bid,
-                        "title": title,
-                        "expected": part,
-                        "on_disk": ci[0],
-                        "parent": str(cur.relative_to(lib)) or ".",
-                    }
-                )
-            break
+        if drift := _first_case_drift(lib, bid, title, rel):
+            out.append(drift)
     return out

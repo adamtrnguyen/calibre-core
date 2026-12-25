@@ -19,94 +19,19 @@ from __future__ import annotations
 
 import sqlite3
 import subprocess
-import unicodedata
 from pathlib import Path
 
 import pytest
 
 from calibre_core.application.writes import (
     add_book,
+    add_format,
     check_duplicate,
     remove_identifier,
     set_book_metadata,
 )
-from calibre_core.domain.normalize import dedup_key
 from calibre_core.domain.write_rules import WriteBlocked, reject_html_entities
 from calibre_core.infrastructure.calibredb import merge_identifiers
-
-# --------------------------------------------------------------------------
-# dedup_key — the normaliser. Its bugs are silent and expensive.
-# --------------------------------------------------------------------------
-
-
-def test_editions_collapse_to_one_key():
-    """Two editions of one work must group, so the pair surfaces for review."""
-    assert dedup_key("The Craft of Research (4th Edition)") == dedup_key(
-        "The Craft of Research, Fifth Edition"
-    )
-
-
-def test_subtitle_is_kept_so_series_volumes_stay_distinct():
-    """Regression: stripping after ':' collapsed 9 Morpho volumes into one group.
-
-    That produced 11 bogus duplicate groups over 32 records in the real library.
-    """
-    keys = {
-        dedup_key("Morpho: Simplified Forms"),
-        dedup_key("Morpho: Hands and Feet"),
-        dedup_key("Morpho: Muscled Bodies"),
-    }
-    assert len(keys) == 3
-
-
-def test_ordinal_only_stripped_before_the_word_edition():
-    """'Second Edition' loses its ordinal; 'The Second Tutorial' keeps it."""
-    assert "second" not in dedup_key("Some Book, Second Edition")
-    assert "second" in dedup_key("The Second Tutorial")
-
-
-def test_cjk_titles_survive_normalisation():
-    """Regression: a `[^a-z0-9]` strip mapped every CJK title to '', so those
-    books vanished from duplicate detection entirely."""
-    a, b = dedup_key("陶哲轩实分析"), dedup_key("线性代数")
-    assert a and b and a != b
-
-
-def test_hangul_survives_because_nfkd_decomposes_it_into_jamo():
-    """The test above passed while Korean was still broken, because it only
-    asserted Chinese. Keeping 가-힯 in the allowed class is NOT sufficient: NFKD
-    decomposes 한 into conjoining Jamo (U+1112 U+1161 U+11AB) in the U+1100
-    block, which that class does not cover.
-
-    Synthetic on purpose: the library's only Korean title (393) carries it in a
-    parenthetical that dedup_key strips anyway, so that record never collapsed.
-    The defect was still live in this gate -- it just had no real witness."""
-    assert dedup_key("한국어 해부학")
-    assert dedup_key("매일 스케치 인물") != dedup_key("한국어 해부학")
-
-
-def test_hangul_survives_from_decomposed_input():
-    """macOS stores filenames NFD, so a title can arrive already decomposed."""
-    assert dedup_key(unicodedata.normalize("NFD", "한국어")) == dedup_key("한국어")
-
-
-def test_kana_voicing_is_not_stripped_as_a_diacritic():
-    """NFKD splits the dakuten off as a combining mark and the diacritic strip
-    deleted it: ドキドキ became トキトキ and が became か (books 922, 923). Voicing
-    is phonemic, so that is a different word and distinct titles can collide."""
-    assert "ドキドキ" in dedup_key("ちょっとドキドキする女の子")
-    assert dedup_key("が") != dedup_key("か")
-
-
-def test_accents_normalise_so_hebert_matches_hebert():
-    assert dedup_key("Hébert Optics") == dedup_key("Hebert Optics")
-
-
-def test_halfwidth_kana_folds_onto_fullwidth():
-    """Non-CJK still goes through NFKD, which is what makes a halfwidth title
-    reachable from a fullwidth query."""
-    assert dedup_key("ｷｬﾗｸﾀｰ") == dedup_key("キャラクター")
-
 
 # --------------------------------------------------------------------------
 # check_duplicate — verdict tiers
@@ -130,6 +55,7 @@ def test_same_isbn_blocks(library):
     )
     assert r["verdict"] == "block"
     assert any(s["signal"] == "isbn" for s in r["signals"])
+    assert check_duplicate(isbn="9781119744825")["verdict"] == "block"
 
 
 def test_isbn_matching_ignores_punctuation(library):
@@ -671,8 +597,338 @@ def test_check_duplicate_warns_on_non_transitive_dupok_chain(library):
     assert r["verdict"] == "warn"
 
 
-def test_openlibrary_fetch_json_rejects_non_http_schemes():
-    from calibre_core.application.openlibrary import fetch_json
+# --------------------------------------------------------------------------
+# size/hash & multi-format duplicate edge paths
+# --------------------------------------------------------------------------
 
-    with pytest.raises(ValueError, match="unsupported URL scheme"):
-        fetch_json("file:///etc/passwd", timeout=1)
+
+def test_same_size_different_bytes_warns_without_inconclusive_note(library, tmp_path):
+    """Same byte length with different bytes is a `size` warning, not a `sha256` block."""
+    library.add(1, "Existing", content=b"AAAA1111")
+    staged = tmp_path / "other.pdf"
+    staged.write_bytes(b"BBBB2222")
+    r = check_duplicate(staged_path=str(staged), title="Other", authors="Someone Else")
+    assert r["verdict"] == "warn"
+    assert len(r["signals"]) == 1
+    assert r["signals"][0]["signal"] == "size"
+    assert "hash inconclusive" not in r["signals"][0]["detail"]
+
+
+def test_same_size_with_missing_library_file_marks_hash_inconclusive(library, tmp_path):
+    """When the catalogue file is absent on disk, size still warns and notes hash inconclusive."""
+    library.add(1, "Ghost File", content=b"AAAA1111", on_disk=False)
+    staged = tmp_path / "incoming.pdf"
+    staged.write_bytes(b"AAAA1111")
+    r = check_duplicate(staged_path=str(staged), title="Other", authors="Someone Else")
+    assert r["verdict"] == "warn"
+    assert r["signals"][0]["signal"] == "size"
+    assert "hash inconclusive" in r["signals"][0]["detail"]
+
+
+def test_same_size_when_sha256_raises_oserror_marks_hash_inconclusive(
+    library, tmp_path, monkeypatch
+):
+    """An unreadable candidate file degrades gracefully to a size warning rather than crashing."""
+    library.add(1, "Existing", content=b"AAAA1111")
+    staged = tmp_path / "incoming.pdf"
+    staged.write_bytes(b"AAAA1111")
+    monkeypatch.setattr(
+        "calibre_core.application.writes.sha256",
+        lambda _p: (_ for _ in ()).throw(OSError("input/output error")),
+    )
+    r = check_duplicate(staged_path=str(staged), title="Other", authors="Someone Else")
+    assert r["verdict"] == "warn"
+    assert r["signals"][0]["signal"] == "size"
+    assert "hash inconclusive" in r["signals"][0]["detail"]
+
+
+def test_title_author_signal_deduplicates_multi_format_books(library):
+    """A book with PDF and EPUB rows in `data` produces one title+author signal, not two."""
+    pdf = library.add(1, "Dual Format Book", authors="Jane Writer", fmt="PDF")
+    con = sqlite3.connect(library.db)
+    con.execute(
+        "INSERT INTO data (book, format, uncompressed_size, name) VALUES (1,'EPUB',10,?)",
+        (pdf.stem,),
+    )
+    con.commit()
+    con.close()
+
+    r = check_duplicate(title="Dual Format Book", authors="Jane Writer")
+    matches = [s for s in r["signals"] if s["signal"] == "title+author"]
+    assert len(matches) == 1 and matches[0]["book_id"] == 1
+
+
+# --------------------------------------------------------------------------
+# add_book, add_format, remove_identifier, set_book_metadata execution paths
+# --------------------------------------------------------------------------
+
+
+def test_add_book_blocks_on_duplicate_and_allows_force_with_tags_and_isbn(
+    library, tmp_path, monkeypatch
+):
+    library.add(1, "Existing", authors="A Writer", isbn="9781119744825")
+    staged = tmp_path / "new.pdf"
+    staged.write_bytes(b"%PDF-1.4\nunique\n")
+
+    with pytest.raises(WriteBlocked, match="guaranteed duplicate"):
+        add_book(
+            str(staged),
+            title="New",
+            authors="Other",
+            isbn="9781119744825",
+            backup_dir=str(tmp_path / "bk"),
+        )
+
+    captured: list[list[str]] = []
+
+    def fake_run(args: list[str]) -> str:
+        captured.append(args)
+        return "Added book ids: 42"
+
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", fake_run)
+    out = add_book(
+        str(staged),
+        title="New",
+        authors="Other",
+        tags="math,optics",
+        isbn="9781119744825",
+        backup_dir=str(tmp_path / "bk"),
+        force=True,
+    )
+    assert out["ok"] is True
+    assert out["book_ids"] == [42]
+    assert Path(out["db_backup"]).exists()
+    assert "--tags" in captured[0] and "math,optics" in captured[0]
+    assert "--identifier" in captured[0] and "isbn:9781119744825" in captured[0]
+
+
+def test_add_book_raises_when_calibredb_reports_no_new_ids(library, tmp_path, monkeypatch):
+    staged = tmp_path / "book.pdf"
+    staged.write_bytes(b"%PDF-1.4\nbody\n")
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", lambda _args: "")
+    with pytest.raises(WriteBlocked, match="reported no new book id"):
+        add_book(str(staged), title="New", authors="Author", backup_dir=str(tmp_path / "bk"))
+
+
+def test_add_format_succeeds_for_new_and_forced_replace_and_verifies_db(
+    library, tmp_path, monkeypatch
+):
+    pdf = library.add(1, "Comic", fmt="CBR", content=b"Rar!data")
+    staged_pdf = tmp_path / "converted.pdf"
+    staged_pdf.write_bytes(b"%PDF-1.4\nconverted\n")
+
+    def fake_add_format(_args: list[str]) -> str:
+        con = sqlite3.connect(library.db)
+        con.execute(
+            "INSERT OR REPLACE INTO data (book, format, uncompressed_size, name) "
+            "VALUES (1,'PDF',20,?)",
+            (pdf.stem,),
+        )
+        con.commit()
+        con.close()
+        return "added"
+
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", fake_add_format)
+    out = add_format(1, str(staged_pdf), backup_dir=str(tmp_path / "bk"))
+    assert out["ok"] is True and out["added"] == "PDF" and out["replaced"] is False
+    assert "PDF" in out["formats"]
+
+    replaced = add_format(1, str(staged_pdf), backup_dir=str(tmp_path / "bk"), force=True)
+    assert replaced["ok"] is True and replaced["replaced"] is True
+
+    staged_epub = tmp_path / "ghost.epub"
+    staged_epub.write_bytes(b"epub")
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", lambda _args: "noop")
+    with pytest.raises(WriteBlocked, match="still has no EPUB"):
+        add_format(1, str(staged_epub), backup_dir=str(tmp_path / "bk"))
+
+
+def test_remove_identifier_drops_target_and_verifies_removal(library, tmp_path, monkeypatch):
+    library.add(1, "Book", isbn="9780367860271")
+    con = sqlite3.connect(library.db)
+    con.execute("INSERT INTO identifiers (book, type, val) VALUES (1,'doi','10.1000/abc')")
+    con.commit()
+    con.close()
+
+    def fake_remove(args: list[str]) -> str:
+        assert "identifiers:isbn:9780367860271" in args
+        con2 = sqlite3.connect(library.db)
+        con2.execute("DELETE FROM identifiers WHERE book=1 AND type='doi'")
+        con2.commit()
+        con2.close()
+        return "updated"
+
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", fake_remove)
+    out = remove_identifier(1, "doi", backup_dir=str(tmp_path / "bk"))
+    assert out["ok"] is True
+    assert out["removed"] == {"doi": "10.1000/abc"}
+    assert out["after"] == {"isbn": "9780367860271"}
+
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", lambda _args: "noop")
+    with pytest.raises(WriteBlocked, match="survived the write"):
+        remove_identifier(1, "isbn", backup_dir=str(tmp_path / "bk"))
+
+
+def test_set_book_metadata_merges_identifiers_and_reports_merge_note(
+    library, tmp_path, monkeypatch
+):
+    library.add(1, "Book", isbn="9780367860271")
+    con = sqlite3.connect(library.db)
+    con.execute("INSERT INTO identifiers (book, type, val) VALUES (1,'zotero','ABC123')")
+    con.commit()
+    con.close()
+
+    seen: list[list[str]] = []
+
+    def fake_run(args: list[str]) -> str:
+        seen.append(args)
+        return "ok"
+
+    monkeypatch.setattr("calibre_core.application.writes.run_calibredb", fake_run)
+    out = set_book_metadata(
+        1,
+        {"Identifiers": "doi:10.1000/xyz"},
+        backup_dir=str(tmp_path / "bk"),
+    )
+    assert out["ok"] is True
+    assert out["identifiers_merged"]["before"] == {"isbn": "9780367860271", "zotero": "ABC123"}
+    assert "doi:10.1000/xyz" in out["identifiers_merged"]["written"]
+    assert "zotero:ABC123" in out["identifiers_merged"]["written"]
+    assert any("zotero:ABC123" in arg for arg in seen[0])
+
+
+# --------------------------------------------------------------------------
+# calibredb infrastructure adapter edge paths
+# --------------------------------------------------------------------------
+
+
+def test_calibredb_path_checks_fallbacks_and_raises_when_absent(tmp_path, monkeypatch):
+    import calibre_core.infrastructure.calibredb as cdb
+
+    monkeypatch.setattr(cdb.shutil, "which", lambda _name: "/usr/local/bin/calibredb")
+    assert cdb.calibredb_path() == "/usr/local/bin/calibredb"
+
+    fake_bin = tmp_path / "calibredb"
+    fake_bin.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(cdb.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(cdb, "_CALIBREDB_FALLBACKS", (str(fake_bin),))
+    assert cdb.calibredb_path() == str(fake_bin)
+
+    monkeypatch.setattr(cdb, "_CALIBREDB_FALLBACKS", (str(tmp_path / "missing"),))
+    with pytest.raises(WriteBlocked, match="calibredb not found"):
+        cdb.calibredb_path()
+
+
+def test_gui_is_open_reflects_pgrep_returncode(real_calibredb_probes, monkeypatch):
+    import calibre_core.infrastructure.calibredb as cdb
+
+    monkeypatch.setattr(
+        cdb.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0),
+    )
+    assert cdb.gui_is_open() is True
+
+    monkeypatch.setattr(
+        cdb.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1),
+    )
+    assert cdb.gui_is_open() is False
+
+
+def test_configured_port_returns_none_when_file_has_no_port_line(tmp_path, monkeypatch):
+    import calibre_core.infrastructure.calibredb as cdb
+
+    cfg = tmp_path / "server-config.txt"
+    cfg.write_text("local_write True\nport not-a-number\n")
+    monkeypatch.setattr(cdb, "SERVER_CONFIG_FILE", cfg)
+    assert cdb._configured_port() is None
+
+
+def test_content_server_url_probes_candidates_offline(real_calibredb_probes, monkeypatch):
+    import urllib.request
+
+    import calibre_core.infrastructure.calibredb as cdb
+
+    class _FakeResp:
+        def __init__(self, status: int):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(cdb, "_candidate_ports", lambda: [8081, 8082, 8080])
+    monkeypatch.setattr(cdb, "calibredb_path", lambda: "calibredb")
+
+    def fake_urlopen(url: str, timeout: int = 2):
+        if ":8081" in url:
+            raise urllib.error.URLError("connection refused")
+        if ":8082" in url:
+            return _FakeResp(503)
+        return _FakeResp(200)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        cdb.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="Calibre_Library\n", stderr=""
+        ),
+    )
+    assert cdb._content_server_url() == "http://localhost:8080/#Calibre_Library"
+
+    # Non-zero calibredb list skips the server and returns None.
+    monkeypatch.setattr(
+        cdb.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="denied"),
+    )
+    assert cdb._content_server_url() is None
+
+
+def test_backup_db_cleans_up_partial_file_on_copy_failure(library, tmp_path, monkeypatch):
+    import calibre_core.infrastructure.calibredb as cdb
+
+    library.add(1, "A Book")
+    bk_dir = tmp_path / "backups"
+    monkeypatch.setattr(
+        cdb.shutil,
+        "copyfileobj",
+        lambda _src, _dst: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        cdb.backup_db(str(bk_dir))
+    assert list(bk_dir.iterdir()) == []
+
+
+def test_run_calibredb_routes_configured_library_via_server_and_reports_failure(
+    library, monkeypatch
+):
+    import calibre_core.infrastructure.calibredb as cdb
+
+    seen: dict[str, list[str]] = {}
+
+    def fake_run(cmd: list[str], **_kw):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="  ok  ", stderr="")
+
+    monkeypatch.setattr(cdb, "configured_library", lambda: library.root)
+    monkeypatch.setattr(cdb, "gui_is_open", lambda: True)
+    monkeypatch.setattr(cdb, "_content_server_url", lambda: "http://localhost:8081/#Live")
+    monkeypatch.setattr(cdb, "calibredb_path", lambda: "calibredb")
+    monkeypatch.setattr(cdb.subprocess, "run", fake_run)
+
+    assert cdb.run_calibredb(["list"]) == "ok"
+    assert seen["cmd"][-2:] == ["--with-library", "http://localhost:8081/#Live"]
+
+    monkeypatch.setattr(
+        cdb.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom"),
+    )
+    with pytest.raises(WriteBlocked, match="calibredb failed: boom"):
+        cdb.run_calibredb(["list"])

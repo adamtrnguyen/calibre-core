@@ -17,11 +17,16 @@ passes one, so it does nothing.
 
 from __future__ import annotations
 
+import socket
 import sqlite3
 from pathlib import Path
 
 import pytest
 from hypothesis import settings as hypothesis_settings
+
+from calibre_core.infrastructure import calibredb as _calibredb
+from calibre_core.infrastructure import sqlite as _sqlite
+from calibre_core.infrastructure import toc as _toc
 
 # Parallel pytest-xdist workers under concurrent `just qa` share CPU; disable
 # wall-clock Hypothesis deadlines so busy runs never flake.
@@ -61,6 +66,7 @@ class LibraryBuilder:
         content: bytes = b"%PDF-1.4\nfixture\n",
         isbn: str | None = None,
         publisher: str | None = None,
+        pubdate: str | None = None,
         on_disk: bool = True,
         path: str | None = None,
     ) -> Path:
@@ -75,10 +81,17 @@ class LibraryBuilder:
         # relative path starts with "/" and mkdir targets the filesystem root.
         first_author = authors.split("&")[0].strip() or "Unknown"
         rel = path if path is not None else f"{first_author}/{safe_title} ({book_id})"
-        con.execute(
-            "INSERT INTO books (id, title, sort, author_sort, path, uuid) VALUES (?,?,?,?,?,?)",
-            (book_id, title, title, first_author, rel, f"uuid-{book_id}"),
-        )
+        if pubdate is None:
+            con.execute(
+                "INSERT INTO books (id, title, sort, author_sort, path, uuid) VALUES (?,?,?,?,?,?)",
+                (book_id, title, title, first_author, rel, f"uuid-{book_id}"),
+            )
+        else:
+            con.execute(
+                "INSERT INTO books (id, title, sort, author_sort, path, uuid, pubdate) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (book_id, title, title, first_author, rel, f"uuid-{book_id}", pubdate),
+            )
         for name in [a.strip() for a in authors.split("&") if a.strip()]:
             row = con.execute("SELECT id FROM authors WHERE name = ?", (name,)).fetchone()
             if row:
@@ -200,14 +213,36 @@ def library_at():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_calibre_env(monkeypatch):
-    """Point CALIBRE_LIBRARY at a nonexistent path and strip DB override by default.
+def _isolate_calibre_env(tmp_path, monkeypatch):
+    """Isolate env vars and host Calibre config files by default.
 
     Ensures no test can accidentally read or mutate the live ~/Calibre Library
-    if it forgets to request the `library` fixture.
+    or pick up host-machine config.toml / macos-env.txt / server-config.txt.
     """
     monkeypatch.setenv("CALIBRE_LIBRARY", "/nonexistent/definitely-not-a-library")
     monkeypatch.delenv("CALIBRE_OVERRIDE_DATABASE_PATH", raising=False)
+    monkeypatch.setattr(_sqlite, "CONFIG_FILE", tmp_path / ".no-config.toml")
+    monkeypatch.setattr(_sqlite, "MACOS_ENV_FILE", tmp_path / ".no-macos-env.txt")
+    monkeypatch.setattr(_calibredb, "SERVER_CONFIG_FILE", tmp_path / ".no-server-config.txt")
+
+
+@pytest.fixture(autouse=True)
+def _block_live_sockets(monkeypatch):
+    """Defense-in-depth offline socket guard.
+
+    `just test` runs with `--disable-socket`, and this fixture ensures direct
+    `pytest` invocations without that flag still refuse live network connections.
+    """
+
+    def _refuse(*args, **kwargs):
+        raise RuntimeError(
+            "offline test suite: live socket access is disabled; "
+            "use a typed fake instead of connecting to the network"
+        )
+
+    monkeypatch.setattr(socket.socket, "connect", _refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", _refuse)
+    monkeypatch.setattr(socket, "create_connection", _refuse)
 
 
 @pytest.fixture()
@@ -217,6 +252,11 @@ def guard_real_library(monkeypatch):
     monkeypatch.delenv("CALIBRE_OVERRIDE_DATABASE_PATH", raising=False)
 
 
+@pytest.fixture()
+def real_calibredb_probes():
+    """Opt out of `_gui_closed`'s calibredb probe stubs to unit-test them offline."""
+
+
 @pytest.fixture(autouse=True)
 def _gui_closed(monkeypatch, request):
     """Stub the Calibre-GUI check for every test that doesn't opt out.
@@ -224,16 +264,22 @@ def _gui_closed(monkeypatch, request):
     The gate reads real process state, so without this stub the developer's
     running Calibre becomes a test fixture and the suite fails whenever it is open.
 
-    Tests that exercise the gate itself request `gui_open` instead.
+    Tests that exercise the gate itself request `gui_open` instead; tests that
+    exercise the probe helpers directly (with stubbed subprocess/urlopen) request
+    `real_calibredb_probes`.
     """
+    if "real_calibredb_probes" in request.fixturenames:
+        return
     # Never probe for a real content server in tests: it serves the live library.
-    monkeypatch.setattr("calibre_core.infrastructure.calibredb._content_server_url", lambda: None)
+    monkeypatch.setattr(_calibredb, "_content_server_url", lambda: None)
     if "gui_open" in request.fixturenames:
         return
-    monkeypatch.setattr("calibre_core.infrastructure.calibredb.gui_is_open", lambda: False)
+    monkeypatch.setattr(_calibredb, "gui_is_open", lambda: False)
+    monkeypatch.setattr(_toc, "gui_is_open", lambda: False)
 
 
 @pytest.fixture()
 def gui_open(monkeypatch):
     """Opt out of `_gui_closed` and assert the gate fires."""
-    monkeypatch.setattr("calibre_core.infrastructure.calibredb.gui_is_open", lambda: True)
+    monkeypatch.setattr(_calibredb, "gui_is_open", lambda: True)
+    monkeypatch.setattr(_toc, "gui_is_open", lambda: True)

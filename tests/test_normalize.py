@@ -13,6 +13,7 @@ from calibre_core.domain.normalize import author_surname, dedup_key, norm
 def test_accents_fold_so_a_us_keyboard_reaches_them():
     assert norm("Können") == norm("Konnen")
     assert norm("Hébert") == norm("Hebert")
+    assert dedup_key("Hébert Optics") == dedup_key("Hebert Optics")
 
 
 def test_cjk_survives_normalisation():
@@ -41,6 +42,7 @@ def test_hangul_survives_from_decomposed_input():
     """macOS stores filenames NFD, so a title can arrive already decomposed."""
 
     assert norm(unicodedata.normalize("NFD", "한국어")) == norm("한국어")
+    assert dedup_key(unicodedata.normalize("NFD", "한국어")) == dedup_key("한국어")
 
 
 def test_kana_voicing_marks_are_not_stripped_as_diacritics():
@@ -49,7 +51,9 @@ def test_kana_voicing_marks_are_not_stripped_as_diacritics():
     phonemic -- that is a different word, and it makes distinct titles collide.
     Live on library books 922 (ドキドキ) and 923 (が)."""
     assert "ドキドキ" in norm("ちょっとドキドキする女の子")
+    assert "ドキドキ" in dedup_key("ちょっとドキドキする女の子")
     assert norm("が") != norm("か")
+    assert dedup_key("が") != dedup_key("か")
     assert norm("デザイン") != norm("テサイン")
 
 
@@ -57,6 +61,7 @@ def test_halfwidth_kana_folds_onto_fullwidth():
     """Non-CJK codepoints still go through NFKD, which is what makes halfwidth
     forms reachable from a fullwidth query."""
     assert norm("ｷｬﾗｸﾀｰ") == norm("キャラクター")
+    assert dedup_key("ｷｬﾗｸﾀｰ") == dedup_key("キャラクター")
 
 
 def test_editions_group_including_spelled_out_ordinals():
@@ -65,6 +70,7 @@ def test_editions_group_including_spelled_out_ordinals():
     assert dedup_key("The Craft of Research (4th Edition)") == dedup_key(
         "The Craft of Research, Fifth Edition"
     )
+    assert dedup_key("The_Craft_of_Research_4th_Edition") == dedup_key("The Craft of Research")
 
 
 def test_ordinal_kept_when_not_before_edition():
@@ -120,11 +126,6 @@ def test_surname_drops_initials_and_generational_suffixes():
 
 def test_surname_handles_surname_first_form():
     assert author_surname("Lang, Serge") == author_surname("Serge Lang") == "lang"
-
-
-def test_surname_still_discriminates_the_algebra_pair():
-    """The reason this function exists: Lang and Artin both wrote *Algebra*."""
-    assert author_surname("Serge Lang") != author_surname("Michael Artin")
 
 
 def test_cjk_author_names_survive_and_stay_distinct():

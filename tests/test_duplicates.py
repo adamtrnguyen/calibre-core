@@ -102,7 +102,9 @@ def test_non_numeric_dupok_entries_are_ignored_not_crashed_on(library):
     the ids it can and drop the prose, rather than raising during a scan."""
     library.add_dupok_column()
     library.add(1, "Anchor")
+    library.add(2, "Prose Only")
     _set_dupok_raw(library, 1, "954, see also, 995")
+    _set_dupok_raw(library, 2, "just a comment with no ids")
     assert dupok_pairs() == {1: {954, 995}}
 
 

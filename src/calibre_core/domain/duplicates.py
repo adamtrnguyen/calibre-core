@@ -98,6 +98,25 @@ def duplicate_verdict(signals: list[dict], pairs: dict[int, set[int]]) -> str:
     return "ok"
 
 
+def _unexcused_groups(
+    buckets: Iterable[list[Book]],
+    pairs: dict[int, set[int]] | None,
+    *,
+    respect_dupok: bool,
+) -> list[list[Book]]:
+    """Deduplicate books within each bucket, drop singletons/excused cliques, and sort."""
+    excuse_pairs = pairs if (respect_dupok and pairs) else {}
+    groups: list[list[Book]] = []
+    for grp in buckets:
+        uniq = {b.id: b for b in grp}
+        if len(uniq) < 2:
+            continue
+        if respect_dupok and all_pairs_excused(uniq, excuse_pairs):
+            continue
+        groups.append([uniq[i] for i in sorted(uniq)])
+    return sorted(groups, key=lambda g: [b.id for b in g])
+
+
 def group_by_title(
     books: Iterable[Book],
     pairs: dict[int, set[int]] | None = None,
@@ -105,21 +124,12 @@ def group_by_title(
     respect_dupok: bool = True,
 ) -> list[list[Book]]:
     """Pure title+surname grouping with optional `#dupok` clique suppression."""
-    excuse_pairs = pairs if (respect_dupok and pairs) else {}
     buckets: dict[tuple[str, str], list[Book]] = defaultdict(list)
     for b in books:
         k = dedup_key(b.title)
-        if not k:
-            continue
-        buckets[(k, author_surname(b.authors_str))].append(b)
-    groups = []
-    for grp in buckets.values():
-        if len(grp) < 2:
-            continue
-        if respect_dupok and all_pairs_excused((x.id for x in grp), excuse_pairs):
-            continue
-        groups.append(sorted(grp, key=lambda b: b.id))
-    return sorted(groups, key=lambda g: g[0].id)
+        if k:
+            buckets[(k, author_surname(b.authors_str))].append(b)
+    return _unexcused_groups(buckets.values(), pairs, respect_dupok=respect_dupok)
 
 
 def group_by_size(
@@ -129,22 +139,12 @@ def group_by_size(
     respect_dupok: bool = True,
 ) -> list[list[Book]]:
     """Pure byte-size grouping with optional `#dupok` clique suppression."""
-    excuse_pairs = pairs if (respect_dupok and pairs) else {}
     buckets: dict[int, list[Book]] = defaultdict(list)
     for b in books:
         for s in b.sizes:
             if s:
                 buckets[s].append(b)
-    groups = []
-    for grp in buckets.values():
-        uniq = {b.id: b for b in grp}
-        if len(uniq) < 2:
-            continue
-        ids = list(uniq)
-        if respect_dupok and all_pairs_excused(ids, excuse_pairs):
-            continue
-        groups.append([uniq[i] for i in sorted(uniq)])
-    return sorted(groups, key=lambda g: g[0].id)
+    return _unexcused_groups(buckets.values(), pairs, respect_dupok=respect_dupok)
 
 
 def group_by_isbn(books: Iterable[Book]) -> list[list[Book]]:

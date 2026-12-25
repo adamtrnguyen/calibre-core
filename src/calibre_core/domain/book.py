@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -21,7 +21,6 @@ class Book:
     pubdate: str | None = None
     last_modified: str | None = None
     publisher: str | None = None
-    _extra: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def authors_str(self) -> str:

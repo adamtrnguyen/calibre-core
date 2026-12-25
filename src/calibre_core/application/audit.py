@@ -22,6 +22,7 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from concurrent import futures
 from pathlib import Path
 from typing import Any
@@ -172,6 +173,8 @@ def run_pdf_scans(
     scan_timeout: int,
     scan_workers: int,
     progress_every: int,
+    *,
+    scan_fn: Callable[[Path, int, int], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Scan every job concurrently, returning results in the ORDER GIVEN.
 
@@ -182,11 +185,12 @@ def run_pdf_scans(
     if not jobs:
         return []
 
+    scanner = scan_fn if scan_fn is not None else scan_pdf_for_isbns
     scan_workers = max(1, scan_workers)
     results_by_id: dict[int, dict[str, Any]] = {}
     with futures.ThreadPoolExecutor(max_workers=scan_workers) as executor:
         pending = {
-            executor.submit(scan_pdf_for_isbns, pdf, pages_each_end, scan_timeout): (book, pdf)
+            executor.submit(scanner, pdf, pages_each_end, scan_timeout): (book, pdf)
             for book, pdf in jobs
         }
         for completed_count, future in enumerate(futures.as_completed(pending), start=1):
@@ -221,6 +225,74 @@ def run_pdf_scans(
     return [results_by_id[int(book.id)] for book, _pdf in jobs if int(book.id) in results_by_id]
 
 
+def _select_scan_jobs(
+    books: list[Book],
+    *,
+    scan_missing: bool,
+    limit_scan: int,
+) -> list[tuple[Book, Path]]:
+    if not scan_missing:
+        return []
+    targets = [b for b in books if not record_isbn(b) and pdf_paths(b)]
+    budget = min(len(targets), limit_scan) if limit_scan > 0 else len(targets)
+    return [(book, pdf_paths(book)[0]) for book in targets[:budget]]
+
+
+def _book_issues(book: Book, isbn: str) -> list[str]:
+    checks = (
+        ("missing-isbn", not isbn),
+        ("missing-publisher", missing_publisher(book)),
+        ("missing-pubdate", missing_pubdate(book)),
+        ("bad-author", bad_author(book)),
+        ("junk-title", junk_title(book)),
+        ("missing-tags", not book.tags),
+    )
+    return [label for label, flagged in checks if flagged]
+
+
+def _classify_book(book: Book, scan: dict[str, Any] | None) -> dict[str, Any]:
+    isbn = record_isbn(book)
+    return {
+        "id": book.id,
+        "title": book.title,
+        "authors": book.authors_str,
+        "isbn": isbn,
+        "publisher": book.publisher or "",
+        "pubdate": book.pubdate or "",
+        "tags": list(book.tags),
+        "formats": [str(p) for p in book.formats],
+        "format_exts": sorted(file_exts(book)),
+        "issues": _book_issues(book, isbn),
+        "scan": scan,
+    }
+
+
+def _scan_stats(isbn_scan: list[dict[str, Any]], scan_timeout: int) -> dict[str, int]:
+    timeout_msg = f"timeout after {scan_timeout}s"
+    with_isbn = single = multi = clean_miss = errors = timeouts = 0
+    for r in isbn_scan:
+        isbns = r.get("isbns") or []
+        err = r.get("error")
+        if isbns:
+            with_isbn += 1
+            single += len(isbns) == 1
+            multi += len(isbns) > 1
+        elif not err:
+            clean_miss += 1
+        if err:
+            errors += 1
+            timeouts += err == timeout_msg
+    return {
+        "scanned_pdf_candidates": len(isbn_scan),
+        "scanned_pdfs_with_isbn": with_isbn,
+        "single_isbn_scan_hits": single,
+        "multi_isbn_scan_hits": multi,
+        "no_isbn_no_error": clean_miss,
+        "scan_errors": errors,
+        "scan_timeouts": timeouts,
+    }
+
+
 def classify(
     books: list[Book],
     library: Path,
@@ -249,13 +321,7 @@ def classify(
         for group in title_groups(db=db_for(library))
     ]
 
-    scan_targets = [b for b in books if not record_isbn(b) and pdf_paths(b)]
-    scan_budget = len(scan_targets)
-    if limit_scan > 0:
-        scan_budget = min(scan_budget, limit_scan)
-    scan_jobs = (
-        [(book, pdf_paths(book)[0]) for book in scan_targets[:scan_budget]] if scan_missing else []
-    )
+    scan_jobs = _select_scan_jobs(books, scan_missing=scan_missing, limit_scan=limit_scan)
     isbn_scan = run_pdf_scans(
         scan_jobs,
         pages_each_end=pages_each_end,
@@ -264,42 +330,7 @@ def classify(
         progress_every=progress_every,
     )
     scan_by_id = {int(r["id"]): r for r in isbn_scan}
-
-    # Annotated because the value types are heterogeneous (int, str, list, dict,
-    # None). Without it a checker infers the union from the literal and then
-    # rejects `"missing-isbn" in r["issues"]` below on the `int` member.
-    records: list[dict[str, Any]] = []
-    for book in books:
-        isbn = record_isbn(book)
-        issues = []
-        if not isbn:
-            issues.append("missing-isbn")
-        if missing_publisher(book):
-            issues.append("missing-publisher")
-        if missing_pubdate(book):
-            issues.append("missing-pubdate")
-        if bad_author(book):
-            issues.append("bad-author")
-        if junk_title(book):
-            issues.append("junk-title")
-        if not book.tags:
-            issues.append("missing-tags")
-
-        records.append(
-            {
-                "id": book.id,
-                "title": book.title,
-                "authors": book.authors_str,
-                "isbn": isbn,
-                "publisher": book.publisher or "",
-                "pubdate": book.pubdate or "",
-                "tags": list(book.tags),
-                "formats": [str(p) for p in book.formats],
-                "format_exts": sorted(file_exts(book)),
-                "issues": issues,
-                "scan": scan_by_id.get(int(book.id)),
-            }
-        )
+    records = [_classify_book(book, scan_by_id.get(int(book.id))) for book in books]
 
     issue_counts = collections.Counter(issue for r in records for issue in r["issues"])
     format_counts = collections.Counter(ext for r in records for ext in r["format_exts"])
@@ -311,12 +342,6 @@ def classify(
     extract_candidates = [
         r for r in records if "missing-isbn" in r["issues"] and "pdf" in r["format_exts"]
     ]
-    scanned_with_isbn = [r for r in isbn_scan if r.get("isbns")]
-    single_isbn_scan_hits = [r for r in isbn_scan if len(r.get("isbns") or []) == 1]
-    multi_isbn_scan_hits = [r for r in isbn_scan if len(r.get("isbns") or []) > 1]
-    scan_errors = [r for r in isbn_scan if r.get("error")]
-    scan_timeouts = [r for r in scan_errors if r.get("error") == f"timeout after {scan_timeout}s"]
-    no_isbn_no_error = [r for r in isbn_scan if not r.get("isbns") and not r.get("error")]
 
     return {
         "summary": {
@@ -326,13 +351,7 @@ def classify(
             "records_with_isbn": sum(1 for r in records if r["isbn"]),
             "safe_existing_isbn_lookup_candidates": len(safe_isbn_lookup),
             "pdf_isbn_extraction_candidates": len(extract_candidates),
-            "scanned_pdf_candidates": len(isbn_scan),
-            "scanned_pdfs_with_isbn": len(scanned_with_isbn),
-            "single_isbn_scan_hits": len(single_isbn_scan_hits),
-            "multi_isbn_scan_hits": len(multi_isbn_scan_hits),
-            "no_isbn_no_error": len(no_isbn_no_error),
-            "scan_errors": len(scan_errors),
-            "scan_timeouts": len(scan_timeouts),
+            **_scan_stats(isbn_scan, scan_timeout),
             "scan_timeout_seconds": scan_timeout if scan_missing else 0,
             "scan_limit": limit_scan if scan_missing else 0,
             "scan_workers": scan_workers if scan_missing else 0,
@@ -350,12 +369,8 @@ def short_record(r: dict[str, Any]) -> str:
     return f"- `{r['id']}` {r.get('title') or ''} — {r.get('authors') or ''}"
 
 
-def write_markdown(report: dict[str, Any], path: Path) -> None:  # noqa: C901 - flat single-pass renderer: one section per report key, no nesting
-    """Render the report for reading. Lists are capped because the point is a
-    queue to work through, not a transcript of the catalogue — the JSON alongside
-    it is complete, and every cap prints how many it elided."""
-    summary = report["summary"]
-    lines = [
+def _summary_lines(summary: dict[str, Any]) -> list[str]:
+    return [
         "# Calibre Metadata Audit",
         "",
         f"Generated: {dt.datetime.now().astimezone().isoformat(timespec='seconds')}",
@@ -378,50 +393,86 @@ def write_markdown(report: dict[str, Any], path: Path) -> None:  # noqa: C901 - 
         "",
         "## Issue Counts",
         "",
+        *(f"- `{issue}`: {count}" for issue, count in summary["issue_counts"].items()),
+        "",
+        "## Format Counts",
+        "",
+        *(f"- `{ext}`: {count}" for ext, count in summary["format_counts"].items()),
     ]
-    for issue, count in summary["issue_counts"].items():
-        lines.append(f"- `{issue}`: {count}")
-    lines.extend(["", "## Format Counts", ""])
-    for ext, count in summary["format_counts"].items():
-        lines.append(f"- `{ext}`: {count}")
 
-    lines.extend(["", "## Existing-ISBN Fill Candidates", ""])
-    for r in report["safe_existing_isbn_lookup"][:80]:
-        lines.append(f"{short_record(r)} — ISBN `{r['isbn']}`; issues: {', '.join(r['issues'])}")
-    if len(report["safe_existing_isbn_lookup"]) > 80:
-        lines.append(f"- ... {len(report['safe_existing_isbn_lookup']) - 80} more")
 
-    found = [r for r in report["isbn_scan"] if r.get("isbns")]
-    lines.extend(["", "## ISBNs Found By PDF Scan", ""])
-    if found:
-        for r in found[:120]:
-            lines.append(f"- `{r['id']}` {r.get('title')} — found {', '.join(r['isbns'])}")
-    else:
-        lines.append("- None in this scan.")
+def _capped_section(
+    heading: str,
+    items: list[str],
+    cap: int,
+    *,
+    empty: str | None = None,
+    show_more: bool = True,
+) -> list[str]:
+    lines = ["", f"## {heading}", ""]
+    if not items:
+        if empty is not None:
+            lines.append(empty)
+        return lines
+    lines.extend(items[:cap])
+    if show_more and len(items) > cap:
+        lines.append(f"- ... {len(items) - cap} more")
+    return lines
 
-    problem_scan = [r for r in report["isbn_scan"] if r.get("error")]
-    lines.extend(["", "## PDF Scan Errors", ""])
-    if problem_scan:
-        for r in problem_scan[:80]:
-            lines.append(f"- `{r['id']}` {r.get('title')} — {r.get('error')}")
-    else:
-        lines.append("- None.")
 
-    lines.extend(["", "## Bad/Junk Metadata Queue", ""])
-    bad = [r for r in report["records"] if {"bad-author", "junk-title"} & set(r["issues"])]
-    for r in bad[:120]:
-        lines.append(f"{short_record(r)} — issues: {', '.join(r['issues'])}")
-    if len(bad) > 120:
-        lines.append(f"- ... {len(bad) - 120} more")
-
-    lines.extend(["", "## Duplicate Title Groups", ""])
-    for group in report["duplicate_title_groups"][:60]:
+def _duplicate_group_lines(groups: list[list[dict[str, Any]]], cap: int = 60) -> list[str]:
+    lines = ["", "## Duplicate Title Groups", ""]
+    for group in groups[:cap]:
         lines.append("")
-        for r in group:
-            lines.append(short_record(r))
-    if len(report["duplicate_title_groups"]) > 60:
-        lines.append(f"- ... {len(report['duplicate_title_groups']) - 60} more groups")
+        lines.extend(short_record(r) for r in group)
+    if len(groups) > cap:
+        lines.append(f"- ... {len(groups) - cap} more groups")
+    return lines
 
+
+def write_markdown(report: dict[str, Any], path: Path) -> None:
+    """Render the report for reading. Lists are capped because the point is a
+    queue to work through, not a transcript of the catalogue — the JSON alongside
+    it is complete, and every cap prints how many it elided."""
+    fill_items = [
+        f"{short_record(r)} — ISBN `{r['isbn']}`; issues: {', '.join(r['issues'])}"
+        for r in report["safe_existing_isbn_lookup"]
+    ]
+    found_items = [
+        f"- `{r['id']}` {r.get('title')} — found {', '.join(r['isbns'])}"
+        for r in report["isbn_scan"]
+        if r.get("isbns")
+    ]
+    error_items = [
+        f"- `{r['id']}` {r.get('title')} — {r.get('error')}"
+        for r in report["isbn_scan"]
+        if r.get("error")
+    ]
+    bad_items = [
+        f"{short_record(r)} — issues: {', '.join(r['issues'])}"
+        for r in report["records"]
+        if {"bad-author", "junk-title"} & set(r["issues"])
+    ]
+    lines = [
+        *_summary_lines(report["summary"]),
+        *_capped_section("Existing-ISBN Fill Candidates", fill_items, cap=80),
+        *_capped_section(
+            "ISBNs Found By PDF Scan",
+            found_items,
+            cap=120,
+            empty="- None in this scan.",
+            show_more=False,
+        ),
+        *_capped_section(
+            "PDF Scan Errors",
+            error_items,
+            cap=80,
+            empty="- None.",
+            show_more=False,
+        ),
+        *_capped_section("Bad/Junk Metadata Queue", bad_items, cap=120),
+        *_duplicate_group_lines(report["duplicate_title_groups"], cap=60),
+    ]
     path.write_text("\n".join(lines) + "\n")
 
 

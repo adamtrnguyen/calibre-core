@@ -31,6 +31,23 @@ def test_token_averaging_lets_a_short_query_reach_a_long_title():
 
 def test_empty_candidate_scores_zero():
     assert score("anything", "") == 0.0
+    assert token_set_ratio("", "anything") == 0.0
+    assert token_set_ratio("anything", "") == 0.0
+
+
+def test_search_accepts_tuples_and_objects_with_tuple_authors():
+    class TupleAuthorBook:
+        def __init__(self, bid: int, title: str, authors: tuple[str, ...]):
+            self.id = bid
+            self.title = title
+            self.authors = authors
+
+    tuple_rows = [(1, "Optics", "Eugene Hecht")]
+    assert [r["id"] for r in search("hecht", tuple_rows, field="authors")] == [1]
+
+    obj_rows = [TupleAuthorBook(2, "Optics", ("Eugene Hecht", "Alfred Zajac"))]
+    res = search("zajac", obj_rows, field="authors")
+    assert len(res) == 1 and res[0]["authors"] == "Eugene Hecht & Alfred Zajac"
 
 
 def test_empty_query_returns_nothing(library):

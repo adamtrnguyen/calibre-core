@@ -227,7 +227,11 @@ def test_file_override_never_redirects_another_library(
     """config.toml / macos-env.txt must not send a fixture or export to the real catalogue."""
     sq = no_location_files
     env_file = tmp_path / "macos-env.txt"
-    env_file.write_text("CALIBRE_OVERRIDE_DATABASE_PATH=/elsewhere/metadata.db\n")
+    env_file.write_text(
+        "# comment line without equals\n"
+        "OTHER_VAR=/ignored\n"
+        "CALIBRE_OVERRIDE_DATABASE_PATH=/elsewhere/metadata.db\n"
+    )
     monkeypatch.setattr(sq, "MACOS_ENV_FILE", env_file)
 
     assert sq.override_db_path() == sq.Path("/elsewhere/metadata.db")

@@ -146,12 +146,13 @@ def dedup_key(title: str, *, drop_manual: bool = False) -> str:
     """
     s = _fold_diacritics(title).casefold()
     s = re.sub(r"\(.*?\)|\[.*?\]|（.*?）", " ", s)
+    s = re.sub(rf"[^a-z0-9{CJK}]+", " ", s)
     s = re.sub(rf"{_ORDINAL}\s+edition\b", " ", s)
     s = re.sub(_EDITION_NOISE, " ", s)
     if drop_manual:
         s = re.sub(_MANUAL, " ", s)
     s = re.sub(_STOPWORDS, " ", s)
-    return re.sub(rf"[^a-z0-9{CJK}]+", " ", s).strip()
+    return " ".join(s.split())
 
 
 def author_surname(authors: str) -> str:

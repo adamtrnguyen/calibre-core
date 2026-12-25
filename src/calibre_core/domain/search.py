@@ -17,6 +17,9 @@ as difflib's ratio. The scorer comparison: docs/history/search-scorer.md.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from typing import Any
+
 from rapidfuzz.distance import Indel
 
 from calibre_core.domain.normalize import norm
@@ -51,9 +54,28 @@ def score(query: str, candidate: str) -> float:
     return max(_sim(query, candidate), token_set_ratio(query, candidate))
 
 
+def _book_fields(book: Any) -> tuple[Any, str, str]:
+    """Extract `(id, title, authors_str)` from a `Book`, duck-typed object, or 3-tuple."""
+    bid = book.id if hasattr(book, "id") else book[0]
+    title = book.title if hasattr(book, "title") else book[1]
+    if hasattr(book, "authors_str"):
+        return bid, title, book.authors_str
+    raw = book.authors if hasattr(book, "authors") else book[2]
+    authors = raw if isinstance(raw, str) else " & ".join(raw)
+    return bid, title, authors
+
+
+def _score_fields(q: str, nt: str, na: str, field: str) -> float:
+    if field == "title":
+        return score(q, nt)
+    if field == "authors":
+        return score(q, na)
+    return max(score(q, nt), score(q, na), score(q, f"{nt} {na}"))
+
+
 def search(
     query: str,
-    books,
+    books: Iterable[Any],
     field: str = "both",
     limit: int = 10,
     threshold: float = DEFAULT_THRESHOLD,
@@ -72,23 +94,9 @@ def search(
     if not q:
         return []
     out: list[dict] = []
-    for b in books:
-        bid = b.id if hasattr(b, "id") else b[0]
-        title = b.title if hasattr(b, "title") else b[1]
-        authors = (
-            b.authors_str
-            if hasattr(b, "authors_str")
-            else (b.authors if hasattr(b, "authors") else b[2])
-        )
-        if not isinstance(authors, str):
-            authors = " & ".join(authors)
-        nt, na = norm(title), norm(authors)
-        if field == "title":
-            s = score(q, nt)
-        elif field == "authors":
-            s = score(q, na)
-        else:
-            s = max(score(q, nt), score(q, na), score(q, f"{nt} {na}"))
+    for book in books:
+        bid, title, authors = _book_fields(book)
+        s = _score_fields(q, norm(title), norm(authors), field)
         if s >= threshold:
             out.append({"score": round(s, 3), "id": bid, "title": title, "authors": authors})
     out.sort(key=lambda r: (-r["score"], r["id"]))

@@ -65,6 +65,16 @@ def test_to_isbn13_lets_editions_be_compared_across_forms():
 def test_hyphenate_is_display_only():
     assert hyphenate(GIBSON_13).count("-") >= 3
     assert clean_isbn(hyphenate(GIBSON_13)) == GIBSON_13
+    assert hyphenate("") == ""
+    assert hyphenate(None) == ""
+    assert hyphenate("not an isbn") == ""
+
+
+def test_isbn13_979_prefix_validates_and_stays_isbn13():
+    isbn_979 = "9791032305690"
+    assert valid_isbn13(isbn_979) and valid_isbn(isbn_979)
+    assert not valid_isbn10(isbn_979)
+    assert to_isbn13(isbn_979) == isbn_979
 
 
 @pytest.mark.parametrize("junk", ["", None, "not an isbn", "12345", "abcdefghij"])

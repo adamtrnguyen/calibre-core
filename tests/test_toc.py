@@ -119,6 +119,9 @@ def test_sanitize_outline_rejects_bool_pages_bad_levels_and_zero_page_docs():
     assert sanitize_outline([{"level": "bad", "title": "Ch 1", "pdf_page": 2}], 10) == [
         [1, "Ch 1", 2]
     ]
+    assert sanitize_outline([{"level": [2], "title": "Ch 1", "pdf_page": 2}], 10) == [
+        [1, "Ch 1", 2]
+    ]
     assert sanitize_outline([{"level": 1, "title": "Ch 1", "pdf_page": 1}], 0) == []
 
 
@@ -337,6 +340,24 @@ def test_a_backup_that_cannot_be_written_leaves_the_original_in_place(tmp_path, 
     assert out["ok"] is False and "backup failed" in out["reason"]
     assert p.read_bytes() == before
     assert list(tmp_path.glob("*.tocinject.pdf")) == []
+
+
+def test_partial_backup_is_unlinked_when_copy_fails(tmp_path, gui_closed, monkeypatch):
+    """A mid-copy I/O failure deletes the partial backup and leaves the original untouched."""
+    import calibre_core.infrastructure.toc as toc_mod
+
+    p = _pdf(tmp_path / "book.pdf")
+    before = p.read_bytes()
+    backups = tmp_path / "bak"
+    monkeypatch.setattr(
+        toc_mod.shutil,
+        "copyfileobj",
+        lambda _src, _dst: (_ for _ in ()).throw(OSError("short write")),
+    )
+    out = inject_outline(p, [{"level": 1, "title": "C", "pdf_page": 1}], backups)
+    assert out["ok"] is False and "backup failed" in out["reason"]
+    assert p.read_bytes() == before
+    assert list(backups.rglob("*.pdf")) == []
 
 
 # --------------------------------------------------------------------------

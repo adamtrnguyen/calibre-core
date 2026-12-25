@@ -2,7 +2,7 @@
 
 Each function here composes domain rules (duplicate detection, validation) with
 infrastructure (calibredb subprocess, DB backup, identifier queries) into one
-gated operation. No subprocess calls or filesystem access of its own.
+gated operation. No subprocess calls of its own.
 """
 
 from __future__ import annotations
@@ -45,32 +45,53 @@ def _isbn_signals(con: sqlite3.Connection, isbn: str | None) -> list[dict]:
     ]
 
 
+def _match_candidate_hash(
+    cand: str,
+    staged_path: str,
+    staged_digest: str | None,
+) -> tuple[bool | None, str | None]:
+    if not os.path.exists(cand):
+        return None, staged_digest
+    try:
+        digest = staged_digest if staged_digest is not None else sha256(staged_path)
+        return sha256(cand) == digest, digest
+    except OSError:
+        return None, staged_digest
+
+
+def _size_signal_entry(
+    book_id: int,
+    title: str,
+    staged_size: int,
+    same_hash: bool | None,
+) -> dict:
+    if same_hash:
+        return {
+            "signal": "sha256",
+            "book_id": book_id,
+            "detail": f"identical file ({staged_size:,} bytes) as {title!r}",
+        }
+    suffix = "" if same_hash is False else "; hash inconclusive"
+    return {
+        "signal": "size",
+        "book_id": book_id,
+        "detail": f"same size ({staged_size:,} bytes) as {title!r}{suffix}",
+    }
+
+
 def _size_signals(rows: list[tuple], staged_path: str | None) -> list[dict]:
     if not staged_path or not os.path.exists(staged_path):
         return []
     staged_size = os.path.getsize(staged_path)
+    lib = str(library_path())
+    staged_digest: str | None = None
     signals: list[dict] = []
-    for r in [r for r in rows if r[6] and int(r[6]) == staged_size]:
-        bid, btitle, bpath, dname, dfmt = r[0], r[1], r[3], r[4], r[5]
-        cand = os.path.join(str(library_path()), bpath, f"{dname}.{dfmt.lower()}")
-        same_hash = None
-        if os.path.exists(cand):
-            try:
-                same_hash = sha256(cand) == sha256(staged_path)
-            except OSError:
-                same_hash = None
-        signals.append(
-            {
-                "signal": "sha256" if same_hash else "size",
-                "book_id": bid,
-                "detail": (
-                    f"identical file ({staged_size:,} bytes) as {btitle!r}"
-                    if same_hash
-                    else f"same size ({staged_size:,} bytes) as {btitle!r}"
-                    + ("" if same_hash is False else "; hash inconclusive")
-                ),
-            }
-        )
+    for bid, btitle, _bauth, bpath, dname, dfmt, usize in rows:
+        if not usize or int(usize) != staged_size:
+            continue
+        cand = os.path.join(lib, bpath, f"{dname}.{dfmt.lower()}")
+        same_hash, staged_digest = _match_candidate_hash(cand, staged_path, staged_digest)
+        signals.append(_size_signal_entry(bid, btitle, staged_size, same_hash))
     return signals
 
 

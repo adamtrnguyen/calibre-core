@@ -31,6 +31,19 @@ def _html_entity(value: str) -> str | None:
     return None
 
 
+def _first_html_entity_block(fields: Mapping[str, object]) -> tuple[str, dict[str, object]] | None:
+    """Return `(reason, detail)` for the first field containing an HTML entity, else `None`."""
+    for name, value in fields.items():
+        if isinstance(value, str) and (ent := _html_entity(value)):
+            return (
+                f"{name!r} contains the HTML entity {ent!r} — pass literal "
+                f"characters (a real '&', not '&amp;'). In authors '&' is the "
+                f"separator, so this would silently create a phantom author.",
+                {"field": name, "value": value, "entity": ent},
+            )
+    return None
+
+
 def reject_html_entities(**fields: object) -> None:
     """Refuse HTML-escaped text in metadata headed for calibredb.
 
@@ -55,16 +68,8 @@ def reject_html_entities(**fields: object) -> None:
     Non-str values pass through untouched; a `fields` dict legitimately carries
     ints and None.
     """
-    for name, value in fields.items():
-        if not isinstance(value, str):
-            continue
-        if ent := _html_entity(value):
-            raise WriteBlocked(
-                f"{name!r} contains the HTML entity {ent!r} — pass literal "
-                f"characters (a real '&', not '&amp;'). In authors '&' is the "
-                f"separator, so this would silently create a phantom author.",
-                {"field": name, "value": value, "entity": ent},
-            )
+    if blocked := _first_html_entity_block(fields):
+        raise WriteBlocked(blocked[0], blocked[1])
 
 
 def metadata_write_block_reason(
@@ -73,14 +78,8 @@ def metadata_write_block_reason(
     force: bool = False,
 ) -> tuple[str, dict[str, object]] | None:
     """Return `(reason, detail)` if `set_book_metadata` must block `fields`, else `None`."""
-    for name, value in fields.items():
-        if isinstance(value, str) and (ent := _html_entity(value)):
-            return (
-                f"{name!r} contains the HTML entity {ent!r} — pass literal "
-                f"characters (a real '&', not '&amp;'). In authors '&' is the "
-                f"separator, so this would silently create a phantom author.",
-                {"field": name, "value": value, "entity": ent},
-            )
+    if blocked := _first_html_entity_block(fields):
+        return blocked
     lowered = {k.lower() for k in fields}
     if "authors" in lowered:
         return (

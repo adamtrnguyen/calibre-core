@@ -183,8 +183,8 @@ def merge_identifiers(book_id: int, incoming: str) -> str:
     does not merge. This merges: same type overwrites, everything else carries.
     """
     merged = current_identifiers(book_id)
-    for pair in (incoming or "").split(","):
-        pair = pair.strip()
+    for raw_pair in (incoming or "").split(","):
+        pair = raw_pair.strip()
         if not pair or ":" not in pair:
             continue
         t, _, v = pair.partition(":")

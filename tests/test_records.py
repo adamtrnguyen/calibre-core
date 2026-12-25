@@ -58,6 +58,20 @@ def test_load_books_returns_every_book(library):
     assert len(load_books()) == 5
 
 
+def test_load_books_ignores_orphan_data_rows(library):
+    """A stray row in `data` referencing a deleted book id must not crash `load_books`."""
+    import sqlite3
+
+    library.add(1, "Real Book")
+    con = sqlite3.connect(library.db)
+    con.execute(
+        "INSERT INTO data (book, format, uncompressed_size, name) VALUES (999,'PDF',12,'ghost')"
+    )
+    con.commit()
+    con.close()
+    assert [b.id for b in load_books()] == [1]
+
+
 # --------------------------------------------------------------------------
 # publisher -- the field whose absence kept a consumer on `calibredb list`
 # --------------------------------------------------------------------------

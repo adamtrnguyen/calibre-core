@@ -335,3 +335,50 @@ def test_every_registered_subcommand_has_a_handler():
     )
     assert registered == handled, f"registered but unhandled: {registered - handled}"
     assert registered == {"books", "resolve", "audit", "metadata-candidates"}
+
+
+def test_resolve_and_audit_human_output_formats(library, tmp_path, capsys):
+    staged = library.add(7, "Human Readable")
+    foreign = tmp_path / "foreign.pdf"
+    foreign.write_bytes(b"%PDF-1.4\n")
+
+    code, out, err = _run(capsys, ["resolve", str(staged), str(foreign)])
+    assert code == 0 and err == ""
+    assert "Human Readable" in out
+    assert "(not in library)" in out
+
+    code, out, err = _run(capsys, ["audit", "--out-dir", str(tmp_path / "reports")])
+    assert code == 0 and err == ""
+    parsed = json.loads(out)
+    assert parsed["books"] == 1 and "\n  " in out
+
+
+def test_schema_error_exits_1_and_broken_pipe_exits_0(library, capsys, monkeypatch):
+    from calibre_core.infrastructure.sqlite import SchemaError
+    from calibre_core.interface import cli
+
+    monkeypatch.setattr(
+        cli,
+        "load_books",
+        lambda: (_ for _ in ()).throw(SchemaError("missing books.uuid")),
+    )
+    code, out, err = _run(capsys, ["books"])
+    assert code == 1 and out == ""
+    assert "unexpected Calibre schema" in err
+
+    monkeypatch.setattr(
+        cli,
+        "load_books",
+        lambda: (_ for _ in ()).throw(BrokenPipeError()),
+    )
+
+    class _FakeStdout:
+        def fileno(self) -> int:
+            return 1
+
+    dup_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(cli.sys, "stdout", _FakeStdout())
+    monkeypatch.setattr(cli.os, "open", lambda _p, _f: 999)
+    monkeypatch.setattr(cli.os, "dup2", lambda src, dst: dup_calls.append((src, dst)))
+    code = main(["books"])
+    assert code == 0 and dup_calls == [(999, 1)]

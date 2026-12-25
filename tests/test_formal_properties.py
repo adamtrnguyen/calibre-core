@@ -15,11 +15,16 @@ import z3
 from hypothesis import given
 from hypothesis import strategies as st
 
+from calibre_core.application.openlibrary import author_overlap, short_authors, title_similarity
+from calibre_core.domain.book import Book, split_field
 from calibre_core.domain.duplicates import (
     all_pairs_excused,
     duplicate_verdict,
     excused,
     excused_within,
+    group_by_isbn,
+    group_by_size,
+    group_by_title,
     parse_dupok_value,
 )
 from calibre_core.domain.isbn import (
@@ -30,7 +35,8 @@ from calibre_core.domain.isbn import (
     valid_isbn10,
     valid_isbn13,
 )
-from calibre_core.domain.normalize import dedup_key, norm
+from calibre_core.domain.normalize import author_surname, dedup_key, norm
+from calibre_core.domain.search import score, search, token_set_ratio
 from calibre_core.domain.write_rules import (
     _NAMED_REFERENCES,
     WriteBlocked,
@@ -402,3 +408,290 @@ def test_hypothesis_sanitize_outline_satisfies_pymupdf_axioms_and_idempotence(
 def test_hypothesis_parse_dupok_value_roundtrips_with_optional_hash(ids: list[int]):
     formatted = ", ".join(f"#{i}" if idx % 2 else str(i) for idx, i in enumerate(ids))
     assert parse_dupok_value(formatted) == set(ids)
+
+
+def _valid_isbn13_from_twelve_digits(twelve: str) -> str:
+    total = sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(twelve))
+    check = str((10 - (total % 10)) % 10)
+    return twelve + check
+
+
+@given(
+    prefix13=st.sampled_from(["978", "979"]),
+    body=st.text(alphabet="0123456789", min_size=9, max_size=9),
+    label=st.sampled_from(["", "ISBN: ", "ISBN-13: ", "isbn-13 "]),
+    sep=st.sampled_from(["", "-", " "]),
+    corrupt_idx=st.integers(min_value=0, max_value=12),
+    delta=st.integers(min_value=1, max_value=9),
+)
+def test_hypothesis_isbn13_both_prefixes_and_any_single_digit_corruption(
+    prefix13: str, body: str, label: str, sep: str, corrupt_idx: int, delta: int
+):
+    isbn13 = _valid_isbn13_from_twelve_digits(prefix13 + body)
+    formatted = (
+        f"{label}{isbn13[:3]}{sep}{isbn13[3:4]}{sep}{isbn13[4:8]}{sep}{isbn13[8:12]}{sep}"
+        f"{isbn13[12:]}"
+    )
+    assert clean_isbn(formatted) == isbn13
+    assert valid_isbn13(formatted)
+    assert valid_isbn(formatted)
+    assert not valid_isbn10(formatted)
+    assert to_isbn13(formatted) == isbn13
+    assert clean_isbn(hyphenate(formatted)) == isbn13
+
+    # ISBN-13 weights (1, 3) are both coprime to 10, so ANY single-digit change breaks checksum.
+    chars = list(isbn13)
+    chars[corrupt_idx] = str((int(chars[corrupt_idx]) + delta) % 10)
+    assert not valid_isbn13("".join(chars))
+
+
+@given(
+    nine=st.text(alphabet="0123456789", min_size=9, max_size=9).filter(lambda s: s != "000000000"),
+    corrupt_idx=st.integers(min_value=0, max_value=9),
+    delta=st.integers(min_value=1, max_value=9),
+    swap_idx=st.integers(min_value=0, max_value=8),
+)
+def test_hypothesis_isbn10_any_single_digit_corruption_and_adjacent_transposition(
+    nine: str, corrupt_idx: int, delta: int, swap_idx: int
+):
+    isbn10 = _valid_isbn10_from_nine_digits(nine)
+    # Single-digit mutation in any position breaks mod-11 checksum.
+    chars = list(isbn10)
+    if corrupt_idx < 9:
+        chars[corrupt_idx] = str((int(chars[corrupt_idx]) + delta) % 10)
+    else:
+        val = 10 if chars[9] == "X" else int(chars[9])
+        new_val = (val + delta) % 11
+        chars[9] = "X" if new_val == 10 else str(new_val)
+    assert not valid_isbn10("".join(chars))
+
+    # Adjacent transposition of two distinct digits always breaks ISBN-10 checksum.
+    if isbn10[swap_idx] != isbn10[swap_idx + 1]:
+        swapped = list(isbn10)
+        swapped[swap_idx], swapped[swap_idx + 1] = swapped[swap_idx + 1], swapped[swap_idx]
+        assert not valid_isbn10("".join(swapped))
+
+
+@given(raw=st.text(max_size=40))
+def test_hypothesis_isbn_idempotence_and_exclusivity(raw: str):
+    cleaned = clean_isbn(raw)
+    assert clean_isbn(cleaned) == cleaned
+    upgraded = to_isbn13(raw)
+    assert to_isbn13(upgraded) == upgraded
+    assert valid_isbn(raw) == (valid_isbn10(raw) or valid_isbn13(raw))
+    assert not (valid_isbn10(raw) and valid_isbn13(raw))
+    if not cleaned:
+        assert upgraded == ""
+        assert hyphenate(raw) == ""
+
+
+@given(text=st.text(max_size=80), drop_manual=st.booleans())
+def test_hypothesis_dedup_key_is_idempotent(text: str, drop_manual: bool):
+    once = dedup_key(text, drop_manual=drop_manual)
+    assert dedup_key(once, drop_manual=drop_manual) == once
+
+
+@given(
+    base=st.text(
+        alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd"), max_codepoint=127),
+        min_size=2,
+        max_size=20,
+    ),
+    edition_tag=st.sampled_from(["(2nd Edition)", "(Fifth Edition)", "[Revised]", "（第2版）"]),
+)
+def test_hypothesis_dedup_key_ignores_bracketed_edition_annotations(base: str, edition_tag: str):
+    assert dedup_key(f"{base} {edition_tag}") == dedup_key(base)
+
+
+@given(
+    first=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=2, max_size=10),
+    last=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=2, max_size=12).filter(
+        lambda s: s not in {"jr", "sr", "ii", "iii", "iv", "phd", "md", "esq"}
+    ),
+    suffix=st.sampled_from(["", " Jr.", " Sr.", " III", " PhD"]),
+    second=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=2, max_size=10),
+)
+def test_hypothesis_author_surname_invariants(first: str, last: str, suffix: str, second: str):
+    full = f"{first.title()} {last.title()}{suffix}"
+    comma = f"{last.title()}, {first.title()}"
+    assert author_surname(full) == last
+    assert author_surname(comma) == last
+    assert author_surname(f"{full} & {second.title()} Someone") == last
+    assert author_surname(author_surname(full)) == last
+
+
+@given(
+    kana=st.text(
+        alphabet="がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポ",
+        min_size=1,
+        max_size=10,
+    )
+)
+def test_hypothesis_voiced_kana_nfc_nfd_equivalence(kana: str):
+    nfd = unicodedata.normalize("NFD", kana)
+    nfc = unicodedata.normalize("NFC", kana)
+    assert norm(nfd) == norm(nfc) == nfc
+    assert dedup_key(nfd) == dedup_key(nfc) == nfc
+
+
+@st.composite
+def _book_list_and_dupok(draw):
+    n = draw(st.integers(min_value=0, max_value=8))
+    titles = [
+        "Algebra",
+        "The Craft of Research (4th Edition)",
+        "Craft of Research, Fifth Edition",
+        "",
+    ]
+    authors_pool = [("Serge Lang",), ("Michael Artin",), ("Wayne C. Booth",), ()]
+    isbn_pairs = [
+        (None, None),
+        ("0471830062", "9780471830061"),
+        ("978-0-367-86027-1", "9780367860271"),
+        ("not-an-isbn", "not-an-isbn"),
+    ]
+    books: list[Book] = []
+    for bid in range(1, n + 1):
+        title = draw(st.sampled_from(titles))
+        authors = draw(st.sampled_from(authors_pool))
+        pair = draw(st.sampled_from(isbn_pairs))
+        isbn = draw(st.sampled_from(pair))
+        sizes = tuple(draw(st.lists(st.sampled_from([0, 100, 200, 300]), max_size=3)))
+        books.append(Book(id=bid, title=title, authors=authors, sizes=sizes, isbn=isbn))
+
+    pairs: dict[int, set[int]] = {}
+    for a in range(1, n + 1):
+        for b in range(1, n + 1):
+            if a != b and draw(st.booleans()):
+                pairs.setdefault(a, set()).add(b)
+    return books, pairs
+
+
+@given(data=_book_list_and_dupok(), perm=st.data())
+def test_hypothesis_dedup_grouping_ordering_permutation_and_dupok_invariants(data, perm):
+    books, pairs = data
+    shuffled = perm.draw(st.permutations(books)) if books else []
+
+    # Reversing every #dupok edge must yield identical suppression because excused() is symmetric.
+    reversed_pairs: dict[int, set[int]] = {}
+    for a, partners in pairs.items():
+        for b in partners:
+            reversed_pairs.setdefault(b, set()).add(a)
+
+    for fn in (group_by_title, group_by_size):
+        raw_groups = fn(books, pairs, respect_dupok=False)
+        filtered = fn(books, pairs, respect_dupok=True)
+        assert fn(shuffled, pairs, respect_dupok=True) == filtered
+        assert fn(books, reversed_pairs, respect_dupok=True) == filtered
+
+        # Structural invariants: size >= 2, sorted ids within each group, sorted across groups.
+        for groups in (raw_groups, filtered):
+            for grp in groups:
+                assert len(grp) >= 2
+                ids = [b.id for b in grp]
+                assert ids == sorted(ids) and len(set(ids)) == len(ids)
+            first_ids = [grp[0].id for grp in groups]
+            assert first_ids == sorted(first_ids)
+
+        # Every group dropped by respect_dupok must satisfy all_pairs_excused, and vice versa.
+        expected_filtered = [
+            grp for grp in raw_groups if not all_pairs_excused((b.id for b in grp), pairs)
+        ]
+        assert filtered == expected_filtered
+
+    isbn_grps = group_by_isbn(books)
+    assert group_by_isbn(shuffled) == isbn_grps
+    for grp in isbn_grps:
+        assert len(grp) >= 2
+        keys = {to_isbn13(b.isbn) for b in grp}
+        assert len(keys) == 1 and "" not in keys
+
+
+@given(
+    q=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=1, max_size=24),
+    c=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", max_size=40),
+)
+def test_hypothesis_search_score_bounds_and_token_order_invariance(q: str, c: str):
+    s = score(q, c)
+    t = token_set_ratio(q, c)
+    assert 0.0 <= s <= 1.0
+    assert 0.0 <= t <= 1.0
+    if not c:
+        assert s == 0.0
+    elif q in c:
+        assert s == 1.0
+    # Reversing token order must not change token_set_ratio.
+    q_rev = " ".join(reversed(q.split()))
+    c_rev = " ".join(reversed(c.split()))
+    assert token_set_ratio(q_rev, c_rev) == pytest.approx(t)
+
+
+@given(
+    query=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=1, max_size=16),
+    titles=st.lists(
+        st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=1, max_size=20),
+        max_size=12,
+    ),
+    limit=st.integers(min_value=1, max_value=10),
+    threshold=st.floats(min_value=0.0, max_value=1.0),
+    margin=st.floats(min_value=0.0, max_value=1.0),
+)
+def test_hypothesis_search_ranking_limit_threshold_and_margin_contract(
+    query: str, titles: list[str], limit: int, threshold: float, margin: float
+):
+    books = [Book(id=i + 1, title=t, authors=("Author",)) for i, t in enumerate(titles)]
+    results = search(query, books, limit=limit, threshold=threshold, margin=margin)
+    assert len(results) <= limit
+    keys = [(-r["score"], r["id"]) for r in results]
+    assert keys == sorted(keys)
+    for r in results:
+        assert r["score"] >= round(threshold, 3) or r["score"] >= threshold - 0.001
+    if results:
+        best = results[0]["score"]
+        for r in results:
+            assert r["score"] >= best - margin - 1e-9
+
+
+@given(
+    authors=st.lists(
+        st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", min_size=1, max_size=16),
+        max_size=6,
+    ),
+    uuid=st.one_of(st.none(), st.text(alphabet="abcdef0123456789-", min_size=1, max_size=20)),
+)
+def test_hypothesis_book_and_openlibrary_metadata_invariants(authors: list[str], uuid: str | None):
+    cleaned = tuple(a.strip() for a in authors if a.strip())
+    book = Book(id=1, title="Title", authors=cleaned, uuid=uuid)
+    assert book.authors_str == " & ".join(cleaned)
+    assert split_field(book.authors_str, "&") == cleaned
+    if uuid:
+        assert book.calibre_url is not None and book.calibre_url.endswith(uuid)
+    else:
+        assert book.calibre_url is None
+
+    # author_overlap is non-negative, order-invariant, and 0 on empty inputs.
+    cand_list = list(cleaned)
+    overlap = author_overlap(book.authors_str, cand_list)
+    assert overlap >= 0
+    assert author_overlap(book.authors_str, list(reversed(cand_list))) == overlap
+    assert author_overlap("", cand_list) == 0
+    assert author_overlap(book.authors_str, []) == 0
+
+    # short_authors truncates past 3 contributors with an explicit +N suffix.
+    summary = short_authors(cand_list)
+    if not cand_list:
+        assert summary == ""
+    elif len(cand_list) <= 3:
+        assert summary == " & ".join(cand_list)
+    else:
+        assert summary.endswith(f"& +{len(cand_list) - 3}")
+
+
+@given(left=st.text(max_size=40), right=st.text(max_size=40))
+def test_hypothesis_title_similarity_bounds_and_empty_guard(left: str, right: str):
+    sim = title_similarity(left, right)
+    assert 0.0 <= sim <= 1.0
+    if not norm(left) or not norm(right):
+        assert sim == 0.0
+    elif norm(left) == norm(right):
+        assert sim == 1.0

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,17 @@ import pytest
 from calibre_core.application import audit
 from calibre_core.domain.book import Book
 from calibre_core.infrastructure.records import load_books
+
+
+def _make_pdf(path: Path, page_texts: list[str]) -> Path:
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
+    for text in page_texts:
+        page = doc.new_page()
+        page.insert_text((72, 72), text)
+    doc.save(str(path))
+    doc.close()
+    return path
 
 
 def _book(bid: int = 1, **kw) -> Book:
@@ -28,7 +40,7 @@ def _book(bid: int = 1, **kw) -> Book:
 # --------------------------------------------------------------------------
 
 
-def test_progress_reads_book_attributes_not_subscripts(capsys, monkeypatch):
+def test_progress_reads_book_attributes_not_subscripts(capsys):
     """`Book` is a frozen dataclass with no `__getitem__`.
 
     The version this moved from printed `id={book['id']}` here, and this line
@@ -39,15 +51,13 @@ def test_progress_reads_book_attributes_not_subscripts(capsys, monkeypatch):
     Asserted with a real `Book`, deliberately: a dict or tuple stand-in supports
     subscripting and would let the bug back in.
     """
-    monkeypatch.setattr(
-        audit, "scan_pdf_for_isbns", lambda p, pages, timeout: {"path": str(p), "isbns": []}
-    )
     out = audit.run_pdf_scans(
         [(_book(7, title="Scanned"), Path("/tmp/x.pdf"))],
         pages_each_end=2,
         scan_timeout=5,
         scan_workers=1,
         progress_every=1,
+        scan_fn=lambda p, _pages, _timeout: {"path": str(p), "isbns": []},
     )
     assert out == [
         {"id": 7, "title": "Scanned", "authors": "An Author", "path": "/tmp/x.pdf", "isbns": []}
@@ -55,46 +65,46 @@ def test_progress_reads_book_attributes_not_subscripts(capsys, monkeypatch):
     assert "id=7 Scanned" in capsys.readouterr().err
 
 
-def test_progress_can_be_silenced(capsys, monkeypatch):
-    monkeypatch.setattr(
-        audit, "scan_pdf_for_isbns", lambda p, pages, timeout: {"path": str(p), "isbns": []}
-    )
+def test_progress_can_be_silenced(capsys):
     audit.run_pdf_scans(
         [(_book(7), Path("/tmp/x.pdf"))],
         pages_each_end=2,
         scan_timeout=5,
         scan_workers=1,
         progress_every=0,
+        scan_fn=lambda p, _pages, _timeout: {"path": str(p), "isbns": []},
     )
     assert capsys.readouterr().err == ""
 
 
-def test_scan_results_come_back_in_the_order_given(monkeypatch):
+def test_scan_results_come_back_in_the_order_given():
     """`as_completed` yields in FINISH order. A report built off that reshuffles
     every run and diffs against itself, so the order is restored."""
-    monkeypatch.setattr(
-        audit, "scan_pdf_for_isbns", lambda p, pages, timeout: {"path": str(p), "isbns": []}
-    )
     jobs = [(_book(b), Path(f"/tmp/{b}.pdf")) for b in (30, 10, 20)]
     out = audit.run_pdf_scans(
-        jobs, pages_each_end=2, scan_timeout=5, scan_workers=3, progress_every=0
+        jobs,
+        pages_each_end=2,
+        scan_timeout=5,
+        scan_workers=3,
+        progress_every=0,
+        scan_fn=lambda p, _pages, _timeout: {"path": str(p), "isbns": []},
     )
     assert [r["id"] for r in out] == [30, 10, 20]
 
 
-def test_a_scan_worker_exception_is_data_not_a_crash(monkeypatch):
+def test_a_scan_worker_exception_is_data_not_a_crash():
     """One hostile PDF must cost one record, not the run."""
 
     def boom(p, pages, timeout):
         raise OSError("device not configured")
 
-    monkeypatch.setattr(audit, "scan_pdf_for_isbns", boom)
     out = audit.run_pdf_scans(
         [(_book(5), Path("/tmp/bad.pdf"))],
         pages_each_end=2,
         scan_timeout=5,
         scan_workers=1,
         progress_every=0,
+        scan_fn=boom,
     )
     assert out[0]["error"] == "OSError: device not configured"
 
@@ -328,3 +338,184 @@ def test_load_books_and_audit_see_the_same_library(library):
     """Guards the seam the previous test exercises from the other side."""
     library.add(1, "A Book")
     assert len(load_books(db=library.db)) == len(audit.audit(library.root)["records"])
+
+
+# --------------------------------------------------------------------------
+# PDF text-layer scan, subprocess wrapper, worker CLI, and markdown elision
+# --------------------------------------------------------------------------
+
+
+def test_scan_pdf_text_layer_reads_front_and_back_pages_only(tmp_path):
+    """Front and back matter are scanned while interior pages are skipped."""
+    pdf = _make_pdf(
+        tmp_path / "book.pdf",
+        [
+            "Title page",
+            "Copyright ISBN-10 0262035618",
+            "Middle chapter citing ISBN-13 978-0-13-110362-7",
+            "Middle chapter 2",
+            "Back cover ISBN-13 978-0-262-03561-3",
+        ],
+    )
+    res = audit._scan_pdf_text_layer(pdf, pages_each_end=2)
+    assert res["path"] == str(pdf)
+    assert res["isbns"] == ["9780262035613", "0262035618"]
+    assert res["text_chars"] > 0
+
+
+def test_scan_pdf_text_layer_reports_corrupt_pdf_as_error(tmp_path):
+    pytest.importorskip("pymupdf")
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"not a valid pdf")
+    res = audit._scan_pdf_text_layer(corrupt, pages_each_end=2)
+    assert res["path"] == str(corrupt)
+    assert "error" in res
+
+
+def test_scan_pdf_for_isbns_handles_timeout_errors_and_bad_json(tmp_path, monkeypatch):
+    pdf = tmp_path / "doc.pdf"
+
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=["x"], timeout=3)),
+    )
+    assert audit.scan_pdf_for_isbns(pdf, 2, timeout=3) == {
+        "path": str(pdf),
+        "error": "timeout after 3s",
+    }
+
+    long_err = "x" * 300
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr=f"line1\n{long_err}"
+        ),
+    )
+    err_res = audit.scan_pdf_for_isbns(pdf, 2, timeout=3)
+    assert err_res["error"] == "x" * 240
+
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 2, stdout="", stderr=""),
+    )
+    assert audit.scan_pdf_for_isbns(pdf, 2, timeout=3)["error"] == "exit code 2"
+
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="{not-json", stderr=""),
+    )
+    assert "invalid worker json" in audit.scan_pdf_for_isbns(pdf, 2, timeout=3)["error"]
+
+    payload = {"path": str(pdf), "isbns": ["9780262035613"], "text_chars": 42}
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(payload), stderr=""
+        ),
+    )
+    assert audit.scan_pdf_for_isbns(pdf, 2, timeout=3) == payload
+
+
+def test_worker_main_prints_json_scan_result(tmp_path, capsys):
+    pdf = _make_pdf(tmp_path / "worker.pdf", ["ISBN-13 978-0-262-03561-3"])
+    code = audit._worker_main(["--scan-one-pdf", str(pdf), "--pages-each-end", "1"])
+    assert code == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["isbns"] == ["9780262035613"]
+
+
+def test_audit_flags_missing_pubdate_and_summarises_scan_outcomes(library, monkeypatch):
+    library.add(
+        1,
+        "Undated Book",
+        authors="Real Author",
+        isbn="9780262035613",
+        publisher="MIT Press",
+        pubdate="0101-01-01T00:00:00+00:00",
+    )
+    library.add(2, "Single Scan", fmt="PDF")
+    library.add(3, "Multi Scan", fmt="PDF")
+    library.add(4, "Timeout Scan", fmt="PDF")
+    library.add(5, "Empty Scan", fmt="PDF")
+
+    fake_results = {
+        "Single Scan": {"isbns": ["9780262035613"]},
+        "Multi Scan": {"isbns": ["9780262035613", "0262035618"]},
+        "Timeout Scan": {"error": "timeout after 5s"},
+        "Empty Scan": {"isbns": []},
+    }
+
+    def fake_scan(path: Path, pages: int, timeout: int) -> dict:
+        for title, res in fake_results.items():
+            if title in str(path):
+                return {"path": str(path), **res}
+        return {"path": str(path), "isbns": []}
+
+    monkeypatch.setattr(audit, "scan_pdf_for_isbns", fake_scan)
+    report = audit.audit(library.root, scan_missing=True, scan_timeout=5, progress_every=0)
+    by_id = {r["id"]: r for r in report["records"]}
+    assert "missing-pubdate" in by_id[1]["issues"]
+    assert [r["id"] for r in report["safe_existing_isbn_lookup"]] == [1]
+    assert report["summary"]["single_isbn_scan_hits"] == 1
+    assert report["summary"]["multi_isbn_scan_hits"] == 1
+    assert report["summary"]["scan_errors"] == 1
+    assert report["summary"]["scan_timeouts"] == 1
+    assert report["summary"]["no_isbn_no_error"] == 1
+
+
+def test_write_markdown_renders_populated_sections_and_elision_caps(tmp_path):
+    report = {
+        "summary": {
+            "books": 130,
+            "records_with_isbn": 85,
+            "safe_existing_isbn_lookup_candidates": 82,
+            "pdf_isbn_extraction_candidates": 2,
+            "scanned_pdf_candidates": 2,
+            "scanned_pdfs_with_isbn": 1,
+            "single_isbn_scan_hits": 1,
+            "multi_isbn_scan_hits": 0,
+            "no_isbn_no_error": 0,
+            "scan_errors": 1,
+            "scan_timeouts": 0,
+            "duplicate_title_groups": 62,
+            "issue_counts": {"bad-author": 122},
+            "format_counts": {"pdf": 130},
+        },
+        "safe_existing_isbn_lookup": [
+            {
+                "id": i,
+                "title": f"Fill {i}",
+                "authors": "Author",
+                "isbn": "9780262035613",
+                "issues": ["missing-publisher"],
+            }
+            for i in range(1, 83)
+        ],
+        "isbn_scan": [
+            {"id": 200, "title": "Found PDF", "isbns": ["9780262035613"]},
+            {"id": 201, "title": "Broken PDF", "error": "timeout after 5s"},
+        ],
+        "records": [
+            {"id": i, "title": f"Bad {i}", "authors": "Unknown", "issues": ["bad-author"]}
+            for i in range(1, 123)
+        ],
+        "duplicate_title_groups": [
+            [
+                {"id": i * 2, "title": f"Dup {i}", "authors": "Author"},
+                {"id": i * 2 + 1, "title": f"Dup {i}", "authors": "Author"},
+            ]
+            for i in range(1, 63)
+        ],
+    }
+    out = tmp_path / "capped.md"
+    audit.write_markdown(report, out)
+    text = out.read_text()
+    assert "... 2 more" in text
+    assert "... 2 more groups" in text
+    assert "Found PDF — found 9780262035613" in text
+    assert "Broken PDF — timeout after 5s" in text
