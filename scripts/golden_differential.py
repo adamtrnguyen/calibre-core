@@ -23,9 +23,9 @@ sys.path.insert(0, str(_HERE.parent / "src"))
 import pre_extraction_matching as old
 
 from calibre_core import __version__
-from calibre_core.domain import duplicates as newdup
 from calibre_core.domain.normalize import author_surname
 from calibre_core.domain.search import search as new_search
+from calibre_core.infrastructure import duplicates as newdup
 from calibre_core.infrastructure.orphans import orphan_dirs as new_orphans
 from calibre_core.infrastructure.records import load_books as new_load
 

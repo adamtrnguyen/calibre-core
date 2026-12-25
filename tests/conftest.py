@@ -199,10 +199,22 @@ def library_at():
     return LibraryBuilder
 
 
+@pytest.fixture(autouse=True)
+def _isolate_calibre_env(monkeypatch):
+    """Point CALIBRE_LIBRARY at a nonexistent path and strip DB override by default.
+
+    Ensures no test can accidentally read or mutate the live ~/Calibre Library
+    if it forgets to request the `library` fixture.
+    """
+    monkeypatch.setenv("CALIBRE_LIBRARY", "/nonexistent/definitely-not-a-library")
+    monkeypatch.delenv("CALIBRE_OVERRIDE_DATABASE_PATH", raising=False)
+
+
 @pytest.fixture()
 def guard_real_library(monkeypatch):
     """Make the real library unreachable, so a test that forgets to redirect fails loudly."""
     monkeypatch.setenv("CALIBRE_LIBRARY", "/nonexistent/definitely-not-a-library")
+    monkeypatch.delenv("CALIBRE_OVERRIDE_DATABASE_PATH", raising=False)
 
 
 @pytest.fixture(autouse=True)

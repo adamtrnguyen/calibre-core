@@ -27,8 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from calibre_core.domain.book import Book
-from calibre_core.domain.duplicates import title_groups
 from calibre_core.domain.isbn import clean_isbn, valid_isbn
+from calibre_core.infrastructure.duplicates import title_groups
 from calibre_core.infrastructure.records import load_books
 from calibre_core.infrastructure.sqlite import db_for
 

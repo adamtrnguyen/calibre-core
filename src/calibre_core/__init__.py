@@ -41,14 +41,9 @@ from calibre_core.domain.book import Book
 from calibre_core.domain.duplicates import (
     all_pairs_excused,
     duplicate_verdict,
-    dupok_pairs,
     excused,
     excused_within,
-    isbn_groups,
     parse_dupok_value,
-    sha256,
-    size_groups,
-    title_groups,
 )
 from calibre_core.domain.isbn import (
     clean_isbn,
@@ -67,6 +62,13 @@ from calibre_core.infrastructure.calibredb import (
     calibredb_path,
     current_identifiers,
     gui_is_open,
+)
+from calibre_core.infrastructure.duplicates import (
+    dupok_pairs,
+    isbn_groups,
+    sha256,
+    size_groups,
+    title_groups,
 )
 from calibre_core.infrastructure.orphans import missing_formats, orphan_dirs, path_case_drift
 from calibre_core.infrastructure.paths import book_id_from_dir, library_root_for, resolve_path

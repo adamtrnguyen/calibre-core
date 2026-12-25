@@ -26,9 +26,6 @@ layers =
     calibre_core.application
     calibre_core.infrastructure
     calibre_core.domain
-ignore_imports =
-    calibre_core.domain.duplicates -> calibre_core.infrastructure.records
-    calibre_core.domain.duplicates -> calibre_core.infrastructure.sqlite
 
 [importlinter:contract:acyclic-siblings]
 name = no import cycles among sibling modules inside any calibre_core package

@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 
-from calibre_core.domain.duplicates import duplicate_verdict, dupok_pairs, sha256
+from calibre_core.domain.duplicates import duplicate_verdict
 from calibre_core.domain.isbn import to_isbn13
 from calibre_core.domain.normalize import author_surname, dedup_key
 from calibre_core.domain.write_rules import (
@@ -26,6 +26,7 @@ from calibre_core.infrastructure.calibredb import (
     merge_identifiers,
     run_calibredb,
 )
+from calibre_core.infrastructure.duplicates import dupok_pairs, sha256
 from calibre_core.infrastructure.sqlite import connect, library_path
 
 # --------------------------------------------------------------------------

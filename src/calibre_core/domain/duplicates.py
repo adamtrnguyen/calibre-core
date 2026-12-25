@@ -1,48 +1,26 @@
-"""Duplicate detection, tiered by whether human judgement is required.
+"""Pure duplicate-detection predicates and grouping logic.
 
 Three independent signals, because each catches what the others cannot:
 
   sha256 / exact size  -- the ONLY signal that finds the same file catalogued
-                          twice under two different titles. Found exactly that in
-                          the real library: ids 954 and 995, identical
-                          sha256, 49,737,184 bytes, long-form vs short-form
-                          title, ~50 MB wasted and invisible to every
-                          title-based check.
+                          twice under two different titles.
   ISBN                  -- same edition, stated by the publisher.
   title + surname       -- plausible; needs a human, because it cannot separate
                           two editions from two copies.
 
-Nothing here deletes. `#dupok` suppression exists so that a pair which is
-deliberate stops being reported on every run — an unsuppressible false positive
-is how a human learns to ignore the output.
+I/O-backed adapters (`sha256`, `dupok_pairs`, and DB-loading `title_groups`,
+`size_groups`, `isbn_groups`) live in `calibre_core.infrastructure.duplicates`
+so the domain layer stays free of SQLite and filesystem dependencies.
 """
 
 from __future__ import annotations
 
-import hashlib
-import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable
-from pathlib import Path
 
 from calibre_core.domain.book import Book
 from calibre_core.domain.isbn import to_isbn13
 from calibre_core.domain.normalize import author_surname, dedup_key
-from calibre_core.infrastructure.records import load_books
-from calibre_core.infrastructure.sqlite import connect, custom_column_id
-
-
-def sha256(path: Path | str, chunk: int = 1 << 20) -> str:
-    # `Path | str`, not `Path`: the body only forwards to `open()`, and the callers
-    # in `writes` hold plain strings -- a staged path arrives from the MCP tool
-    # surface as JSON, and the library-side candidate is built with `os.path.join`.
-    # Annotating it `Path` made every real call a type error while working fine at
-    # runtime, which is the annotation being wrong rather than the callers.
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for block in iter(lambda: fh.read(chunk), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def parse_dupok_value(val: object) -> set[int]:
@@ -57,38 +35,6 @@ def parse_dupok_value(val: object) -> set[int]:
         if cleaned.isascii() and cleaned.isdigit():
             ids.add(int(cleaned))
     return ids
-
-
-def dupok_pairs(db: Path | None = None) -> dict[int, set[int]]:
-    """book id -> ids it is explicitly allowed to duplicate.
-
-    Stored in the `#dupok` custom column rather than a file, so the exemption
-    travels with the record and is visible in the Calibre GUI. A markdown
-    allowlist drifted: 4 of its 7 entries named pairs that never grouped, while
-    it missed all four series that did.
-    """
-    cid = custom_column_id("dupok", db)
-    if cid is None:
-        return {}
-    out: dict[int, set[int]] = defaultdict(set)
-    con = connect(db)
-    try:
-        rows = con.execute(
-            f"SELECT l.book, v.value FROM books_custom_column_{cid}_link l "
-            f"JOIN custom_column_{cid} v ON v.id = l.value"
-        ).fetchall()
-    except sqlite3.Error:
-        # The custom_column_<id> tables only exist once the column has been
-        # created; a missing table means "no exemptions recorded", not a bug.
-        # Narrow deliberately: a blind except here would swallow real errors.
-        return {}
-    finally:
-        con.close()
-    for book, val in rows:
-        parsed = parse_dupok_value(val)
-        if parsed:
-            out[book].update(parsed)
-    return dict(out)
 
 
 def excused(a: int, b: int, pairs: dict[int, set[int]]) -> bool:
@@ -152,19 +98,14 @@ def duplicate_verdict(signals: list[dict], pairs: dict[int, set[int]]) -> str:
     return "ok"
 
 
-def title_groups(
-    books: list[Book] | None = None,
-    db: Path | None = None,
+def group_by_title(
+    books: Iterable[Book],
+    pairs: dict[int, set[int]] | None = None,
     *,
     respect_dupok: bool = True,
 ) -> list[list[Book]]:
-    """Group by normalised title + first-author surname.
-
-    Surname is part of the key deliberately: on title alone, Lang and Artin's
-    *Algebra* are duplicates. The subtitle is kept, so series volumes stay apart.
-    """
-    books = books if books is not None else load_books(db)
-    pairs = dupok_pairs(db) if respect_dupok else {}
+    """Pure title+surname grouping with optional `#dupok` clique suppression."""
+    excuse_pairs = pairs if (respect_dupok and pairs) else {}
     buckets: dict[tuple[str, str], list[Book]] = defaultdict(list)
     for b in books:
         k = dedup_key(b.title)
@@ -175,29 +116,20 @@ def title_groups(
     for grp in buckets.values():
         if len(grp) < 2:
             continue
-        # EVERY pair, not any: a three-book group with one excused pair still has
-        # a real duplicate in it, so it must still be reported.
-        if respect_dupok and all_pairs_excused((x.id for x in grp), pairs):
+        if respect_dupok and all_pairs_excused((x.id for x in grp), excuse_pairs):
             continue
         groups.append(sorted(grp, key=lambda b: b.id))
     return sorted(groups, key=lambda g: g[0].id)
 
 
-def size_groups(
-    books: list[Book] | None = None,
-    db: Path | None = None,
+def group_by_size(
+    books: Iterable[Book],
+    pairs: dict[int, set[int]] | None = None,
     *,
     respect_dupok: bool = True,
 ) -> list[list[Book]]:
-    """Group by identical format byte size, read from `data.uncompressed_size`.
-
-    Zero file reads: the size is a catalogue column. That matters because the
-    library is on OneDrive where most files are dataless placeholders and reading
-    one byte hydrates the whole file, so a hashing sweep would be a multi-GB
-    download. Hash only these candidates, and only if you need certainty.
-    """
-    books = books if books is not None else load_books(db)
-    pairs = dupok_pairs(db) if respect_dupok else {}
+    """Pure byte-size grouping with optional `#dupok` clique suppression."""
+    excuse_pairs = pairs if (respect_dupok and pairs) else {}
     buckets: dict[int, list[Book]] = defaultdict(list)
     for b in books:
         for s in b.sizes:
@@ -209,18 +141,14 @@ def size_groups(
         if len(uniq) < 2:
             continue
         ids = list(uniq)
-        if respect_dupok and all_pairs_excused(ids, pairs):
+        if respect_dupok and all_pairs_excused(ids, excuse_pairs):
             continue
         groups.append([uniq[i] for i in sorted(uniq)])
     return sorted(groups, key=lambda g: g[0].id)
 
 
-def isbn_groups(books: list[Book] | None = None, db: Path | None = None) -> list[list[Book]]:
-    """Group by identical ISBN in its ISBN-13 form — same edition, per the publisher.
-
-    The ISBN-13 form is the key so that an ISBN-10 and its ISBN-13 group together.
-    """
-    books = books if books is not None else load_books(db)
+def group_by_isbn(books: Iterable[Book]) -> list[list[Book]]:
+    """Pure ISBN-13-normalised grouping so ISBN-10 and ISBN-13 match."""
     buckets: dict[str, list[Book]] = defaultdict(list)
     for b in books:
         c = to_isbn13(b.isbn)

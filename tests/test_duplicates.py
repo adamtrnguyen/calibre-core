@@ -18,11 +18,13 @@ import sqlite3
 from calibre_core.domain.duplicates import (
     all_pairs_excused,
     duplicate_verdict,
-    dupok_pairs,
     excused,
     excused_within,
-    isbn_groups,
     parse_dupok_value,
+)
+from calibre_core.infrastructure.duplicates import (
+    dupok_pairs,
+    isbn_groups,
     sha256,
     size_groups,
     title_groups,
